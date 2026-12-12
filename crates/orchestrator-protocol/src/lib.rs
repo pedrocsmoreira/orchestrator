@@ -1,0 +1,156 @@
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+use thiserror::Error;
+use uuid::Uuid;
+
+macro_rules! define_id {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub Uuid);
+
+        impl $name {
+            pub fn new() -> Self {
+                Self(Uuid::new_v4())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+define_id!(HostId);
+define_id!(ProjectId);
+define_id!(AgentSessionId);
+
+/// Execution permission policy applied to ACP `session/request_permission` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Read-only mode: mutating edits/commands are automatically rejected.
+    Plan,
+    /// Supervised mode: prompts the user to allow or reject each permission request.
+    #[default]
+    Edit,
+    /// Autonomous mode: automatically approves permission requests.
+    Auto,
+}
+
+impl PermissionMode {
+    pub const ALL: [PermissionMode; 3] = [
+        PermissionMode::Plan,
+        PermissionMode::Edit,
+        PermissionMode::Auto,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "Plan",
+            PermissionMode::Edit => "Edit",
+            PermissionMode::Auto => "Auto",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "Read-only — blocks file edits",
+            PermissionMode::Edit => "Asks permission before edits",
+            PermissionMode::Auto => "Auto-accepts all actions",
+        }
+    }
+}
+
+/// Live lifecycle status for an agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    #[default]
+    Idle,
+    Running,
+    AwaitingPermission,
+    Error,
+}
+
+impl AgentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentStatus::Idle => "Idle",
+            AgentStatus::Running => "Running",
+            AgentStatus::AwaitingPermission => "Needs Approval",
+            AgentStatus::Error => "Error",
+        }
+    }
+}
+
+/// Basic metadata describing an Orchestrator host (local in-process or remote over tunnel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub id: HostId,
+    pub name: String,
+    pub is_local: bool,
+    pub os: String,
+    pub default_shell: String,
+}
+
+/// Registered Git repository managed by a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub id: ProjectId,
+    pub name: String,
+    pub root_path: PathBuf,
+    pub default_branch: String,
+}
+
+/// Summary of an individual agent session running in an isolated Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionSummary {
+    pub id: AgentSessionId,
+    pub project_id: ProjectId,
+    pub name: String,
+    pub branch: String,
+    pub worktree_path: PathBuf,
+    pub harness_name: String,
+    pub status: AgentStatus,
+    pub permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("session not found: {0}")]
+    SessionNotFound(AgentSessionId),
+
+    #[error("project not found: {0}")]
+    ProjectNotFound(ProjectId),
+
+    #[error("transport error: {0}")]
+    Transport(String),
+
+    #[error("internal host error: {0}")]
+    Internal(String),
+}
+
+/// Unified client interface implemented both by the local in-process host
+/// and (in Phase 2) by the remote WebSocket host client.
+#[async_trait]
+pub trait HostClient: Send + Sync {
+    async fn host_info(&self) -> Result<HostInfo, ProtocolError>;
+    async fn list_projects(&self) -> Result<Vec<ProjectSummary>, ProtocolError>;
+    async fn list_sessions(&self) -> Result<Vec<AgentSessionSummary>, ProtocolError>;
+    async fn set_permission_mode(
+        &self,
+        session_id: AgentSessionId,
+        mode: PermissionMode,
+    ) -> Result<(), ProtocolError>;
+}

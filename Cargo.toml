@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/orchestrator-protocol",
+    "crates/orchestrator-host",
+    "crates/orchestrator-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+unicode-segmentation = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+orchestrator-protocol = { path = "crates/orchestrator-protocol" }
+orchestrator-host = { path = "crates/orchestrator-host" }
