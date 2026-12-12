@@ -503,6 +503,14 @@ impl OrchestratorShell {
         session_id: AgentSessionId,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .is_some_and(|s| s.worktree_missing)
+        {
+            return;
+        }
         let already_has = self
             .session_terminals
             .get(&session_id)
@@ -1018,6 +1026,17 @@ impl OrchestratorShell {
         let view_for_term = cx.entity();
         let view_for_settings = cx.entity();
 
+        let running_count = self
+            .sessions
+            .iter()
+            .filter(|s| s.status == AgentStatus::Running)
+            .count();
+        let approval_count = self
+            .sessions
+            .iter()
+            .filter(|s| s.status == AgentStatus::AwaitingPermission)
+            .count();
+
         let left_inset = if cfg!(target_os = "macos") {
             px(76.0)
         } else {
@@ -1068,7 +1087,23 @@ impl OrchestratorShell {
                         theme.bg_elevated,
                         theme.text_secondary,
                         theme.border_default,
-                    )),
+                    ))
+                    .when(running_count > 0, |el| {
+                        el.child(tag(
+                            format!("{running_count} running"),
+                            theme.diff_add_bg,
+                            theme.diff_add_text,
+                            theme.status_running,
+                        ))
+                    })
+                    .when(approval_count > 0, |el| {
+                        el.child(tag(
+                            format!("{approval_count} approval"),
+                            theme.bg_elevated,
+                            theme.status_attention,
+                            theme.status_attention,
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -1470,6 +1505,39 @@ impl OrchestratorShell {
                                                             theme.status_attention,
                                                         ))
                                                     })
+                                                    .when(
+                                                        !needs_approval
+                                                            && session.status
+                                                                == AgentStatus::Running,
+                                                        |el| {
+                                                            el.child(tag(
+                                                                "Running",
+                                                                theme.diff_add_bg,
+                                                                theme.diff_add_text,
+                                                                theme.status_running,
+                                                            ))
+                                                        },
+                                                    )
+                                                    .when(session.worktree_missing, |el| {
+                                                        el.child(tag(
+                                                            "Missing",
+                                                            theme.diff_del_bg,
+                                                            theme.diff_del_text,
+                                                            theme.status_error,
+                                                        ))
+                                                    })
+                                                    .when(
+                                                        !session.worktree_missing
+                                                            && session.status == AgentStatus::Error,
+                                                        |el| {
+                                                            el.child(tag(
+                                                                "Error",
+                                                                theme.diff_del_bg,
+                                                                theme.diff_del_text,
+                                                                theme.status_error,
+                                                            ))
+                                                        },
+                                                    )
                                                     .when(session.is_dirty, |el| {
                                                         el.child(
                                                             div()
@@ -1624,9 +1692,19 @@ impl OrchestratorShell {
                     }),
             )
             .when_some(self.notice.clone(), |el, notice| {
+                let show_settings_action = notice.is_error
+                    && (notice.message.contains("harness")
+                        || notice.message.contains("ACP")
+                        || notice.message.contains("command"));
+                let view_notice_settings = cx.entity();
+
                 el.child(
                     div()
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
                         .px(px(16.0))
                         .py(px(6.0))
                         .bg(if notice.is_error {
@@ -1646,9 +1724,70 @@ impl OrchestratorShell {
                         } else {
                             theme.text_primary
                         })
-                        .child(notice.message),
+                        .child(notice.message)
+                        .when(show_settings_action, |r| {
+                            r.child(button(
+                                "notice-open-settings-btn",
+                                "Open Settings",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |window, cx| {
+                                    view_notice_settings.update(cx, |this, cx| {
+                                        this.open_settings_modal(window, cx);
+                                    });
+                                },
+                            ))
+                        }),
                 )
             })
+            .when_some(
+                active_session
+                    .as_ref()
+                    .filter(|s| s.worktree_missing)
+                    .cloned(),
+                |el, missing_session| {
+                    let view_remove = cx.entity();
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .bg(theme.diff_del_bg)
+                            .border_b_1()
+                            .border_color(theme.status_error)
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.diff_del_text)
+                                    .child(format!(
+                                        "Worktree missing on disk: `{}`",
+                                        missing_session.worktree_path.display()
+                                    )),
+                            )
+                            .child(button(
+                                "remove-missing-session-btn",
+                                "Remove Missing Session",
+                                ButtonVariant::Danger,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |window, cx| {
+                                    view_remove.update(cx, |this, cx| {
+                                        this.open_delete_session_modal(
+                                            missing_session.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )),
+                    )
+                },
+            )
             .child(if active_session.is_none() {
                 // Empty state onboarding
                 div()

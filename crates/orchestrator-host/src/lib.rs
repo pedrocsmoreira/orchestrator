@@ -1,7 +1,9 @@
 pub mod config_store;
+pub mod db;
 pub mod state_store;
 
 pub use config_store::ConfigStore;
+pub use db::Database;
 pub use state_store::{StateStore, WorkspaceState};
 
 use async_trait::async_trait;
@@ -46,7 +48,7 @@ pub struct LocalHost {
     info: HostInfo,
     runtime: Option<tokio::runtime::Runtime>,
     config_store: ConfigStore,
-    state_store: StateStore,
+    db: Arc<Database>,
     config: RwLock<AppConfig>,
     projects: Arc<RwLock<Vec<ProjectSummary>>>,
     sessions: Arc<RwLock<Vec<AgentSessionSummary>>>,
@@ -82,10 +84,9 @@ impl LocalHost {
     }
 
     pub fn with_config_path(config_path: PathBuf) -> Self {
-        let state_path = config_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("state.json");
+        let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+        let db_path = base_dir.join("orchestrator.db");
+        let legacy_state_path = base_dir.join("state.json");
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -95,18 +96,52 @@ impl LocalHost {
             .expect("failed to build LocalHost Tokio runtime");
 
         let config_store = ConfigStore::new(config_path);
-        let state_store = StateStore::new(state_path);
         let loaded_config = config_store.load_or_init().unwrap_or_default();
-        let mut loaded_state = state_store.load_or_default();
 
-        let mut initial_messages = HashMap::new();
-        for session in &mut loaded_state.sessions {
-            session.status = AgentStatus::Idle;
-            if let Ok(status) = orchestrator_git::worktree_status(&session.worktree_path) {
-                session.is_dirty = status.is_dirty;
-                session.changed_files = status.changed_files;
+        let db = Arc::new(Database::open(&db_path).expect("failed to initialize SQLite database"));
+
+        // Seamless one-time migration from legacy state.json if SQLite is brand new.
+        if db.is_empty() && legacy_state_path.exists() {
+            let legacy_store = StateStore::new(legacy_state_path);
+            let legacy = legacy_store.load_or_default();
+            if !legacy.projects.is_empty() || !legacy.sessions.is_empty() {
+                let _ = db.import_legacy_state(legacy);
             }
-            initial_messages.insert(session.id, vec![Self::welcome_message_for(session)]);
+        }
+
+        let mut loaded = db.load_all().unwrap_or_default();
+
+        // Reconcile persisted sessions against on-disk Git worktrees on startup.
+        for session in &mut loaded.sessions {
+            if !session.worktree_path.exists() {
+                session.worktree_missing = true;
+                session.status = AgentStatus::Error;
+                session.is_dirty = false;
+                session.changed_files = 0;
+            } else {
+                session.worktree_missing = false;
+                session.status = AgentStatus::Idle;
+                if let Ok(status) = orchestrator_git::worktree_status(&session.worktree_path) {
+                    session.is_dirty = status.is_dirty;
+                    session.changed_files = status.changed_files;
+                }
+            }
+
+            let msg_list = loaded.messages.entry(session.id).or_default();
+            if msg_list.is_empty() {
+                msg_list.push(Self::welcome_message_for(session));
+            }
+            if session.worktree_missing {
+                let already_warned = msg_list
+                    .last()
+                    .is_some_and(|m| m.text.contains("Worktree directory is missing on disk"));
+                if !already_warned {
+                    msg_list.push(ChatMessage::error(format!(
+                        "Worktree directory is missing on disk: `{}`. It may have been deleted outside Orchestrator—you can remove this session from the sidebar.",
+                        session.worktree_path.display()
+                    )));
+                }
+            }
         }
 
         let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
@@ -118,18 +153,18 @@ impl LocalHost {
             default_shell,
         };
 
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(2048);
 
         Self {
             info,
             runtime: Some(runtime),
             config_store,
-            state_store,
+            db,
             config: RwLock::new(loaded_config),
-            projects: Arc::new(RwLock::new(loaded_state.projects)),
-            sessions: Arc::new(RwLock::new(loaded_state.sessions)),
-            turns: Arc::new(RwLock::new(loaded_state.turns)),
-            messages: Arc::new(RwLock::new(initial_messages)),
+            projects: Arc::new(RwLock::new(loaded.projects)),
+            sessions: Arc::new(RwLock::new(loaded.sessions)),
+            turns: Arc::new(RwLock::new(loaded.turns)),
+            messages: Arc::new(RwLock::new(loaded.messages)),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             active_acp: Arc::new(Mutex::new(HashMap::new())),
             terminals: Arc::new(Mutex::new(HashMap::new())),
@@ -209,6 +244,13 @@ impl LocalHost {
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
 
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
+
         let checkpoint = self
             .turns_snapshot(session_id)
             .into_iter()
@@ -232,6 +274,13 @@ impl LocalHost {
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
 
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
+
         orchestrator_git::branch_diff(&session.worktree_path, &session.base_branch)
             .map_err(|err| ProtocolError::Git(err.to_string()))
     }
@@ -246,6 +295,13 @@ impl LocalHost {
             .into_iter()
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
 
         orchestrator_git::revert_file(&session.worktree_path, &file_path)
             .map_err(|err| ProtocolError::Git(err.to_string()))?;
@@ -271,6 +327,13 @@ impl LocalHost {
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
 
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
+
         let sha = orchestrator_git::commit_all(&session.worktree_path, &message)
             .map_err(|err| ProtocolError::Git(err.to_string()))?;
 
@@ -291,6 +354,13 @@ impl LocalHost {
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
 
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
+
         orchestrator_git::push_branch(&session.worktree_path, &session.branch)
             .map_err(|err| ProtocolError::Git(err.to_string()))
     }
@@ -306,6 +376,13 @@ impl LocalHost {
             .into_iter()
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
 
         let config = self.config_snapshot();
         let shell = orchestrator_pty::resolve_default_shell(
@@ -496,7 +573,7 @@ impl LocalHost {
             active.handle.set_permission_mode(mode);
         }
 
-        self.persist_state()?;
+        self.db.update_session_permission_mode(session_id, mode)?;
         Ok(())
     }
 
@@ -622,22 +699,6 @@ impl LocalHost {
         Ok(())
     }
 
-    fn persist_state(&self) -> Result<(), ProtocolError> {
-        let projects = self.projects_snapshot();
-        let sessions = self.sessions_snapshot();
-        let turns = self
-            .turns
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        self.state_store
-            .save(&WorkspaceState {
-                projects,
-                sessions,
-                turns,
-            })
-    }
-
     pub fn add_project_sync(
         &self,
         path: PathBuf,
@@ -671,10 +732,10 @@ impl LocalHost {
             default_branch: info.default_branch,
             worktree_dir_override: cleaned_override,
         };
+        self.db.insert_project(&project)?;
         projects.push(project.clone());
         drop(projects);
 
-        self.persist_state()?;
         Ok(project)
     }
 
@@ -701,7 +762,7 @@ impl LocalHost {
         }
         drop(projects);
 
-        self.persist_state()?;
+        self.db.delete_project(project_id)?;
         Ok(())
     }
 
@@ -762,10 +823,15 @@ impl LocalHost {
             permission_mode,
             is_dirty: false,
             changed_files: 0,
+            worktree_missing: false,
         };
 
+        let welcome = Self::welcome_message_for(&session);
+        self.db.insert_session(&session)?;
+        let _ = self.db.upsert_message(session.id, &welcome);
+
         if let Ok(mut msgs) = self.messages.write() {
-            msgs.insert(session.id, vec![Self::welcome_message_for(&session)]);
+            msgs.insert(session.id, vec![welcome]);
         }
 
         let mut sessions = self
@@ -775,7 +841,6 @@ impl LocalHost {
         sessions.push(session.clone());
         drop(sessions);
 
-        self.persist_state()?;
         Ok(session)
     }
 
@@ -817,12 +882,11 @@ impl LocalHost {
 
         if let Some(project) = project {
             let branch_arg = delete_branch.then_some(session.branch.as_str());
-            orchestrator_git::remove_worktree(
+            let _ = orchestrator_git::remove_worktree(
                 &project.root_path,
                 &session.worktree_path,
                 branch_arg,
-            )
-            .map_err(|err| ProtocolError::Git(err.to_string()))?;
+            );
             orchestrator_git::cleanup_session_checkpoints(
                 &project.root_path,
                 &session_id.to_string(),
@@ -843,7 +907,7 @@ impl LocalHost {
         sessions.retain(|s| s.id != session_id);
         drop(sessions);
 
-        self.persist_state()?;
+        self.db.delete_session(session_id)?;
         Ok(())
     }
 
@@ -854,14 +918,22 @@ impl LocalHost {
             .map_err(|_| ProtocolError::Internal("sessions lock poisoned".to_string()))?;
 
         for session in sessions.iter_mut() {
-            match orchestrator_git::worktree_status(&session.worktree_path) {
-                Ok(status) => {
-                    session.is_dirty = status.is_dirty;
-                    session.changed_files = status.changed_files;
-                }
-                Err(_) => {
-                    session.is_dirty = false;
-                    session.changed_files = 0;
+            if !session.worktree_path.exists() {
+                session.worktree_missing = true;
+                session.is_dirty = false;
+                session.changed_files = 0;
+                session.status = AgentStatus::Error;
+            } else {
+                session.worktree_missing = false;
+                match orchestrator_git::worktree_status(&session.worktree_path) {
+                    Ok(status) => {
+                        session.is_dirty = status.is_dirty;
+                        session.changed_files = status.changed_files;
+                    }
+                    Err(_) => {
+                        session.is_dirty = false;
+                        session.changed_files = 0;
+                    }
                 }
             }
         }
@@ -885,6 +957,13 @@ impl LocalHost {
             .into_iter()
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
 
         if matches!(
             session.status,
@@ -934,6 +1013,9 @@ impl LocalHost {
         let user_msg = ChatMessage::user(trimmed.clone());
         let assistant_msg = ChatMessage::assistant_streaming();
         let assistant_msg_id = assistant_msg.id;
+
+        let _ = self.db.upsert_message(session_id, &user_msg);
+        let _ = self.db.upsert_message(session_id, &assistant_msg);
 
         if let Ok(mut msgs) = self.messages.write() {
             let list = msgs.entry(session_id).or_default();
@@ -1033,10 +1115,9 @@ impl LocalHost {
 
         let session_id = session.id;
         let worktree_path = session.worktree_path.clone();
-        let projects_ref = self.projects.clone();
         let sessions_ref = self.sessions.clone();
         let turns_ref = self.turns.clone();
-        let state_store = self.state_store.clone();
+        let db_ref = self.db.clone();
         let messages_ref = self.messages.clone();
         let pending_perms_ref = self.pending_permissions.clone();
         let active_acp_ref = self.active_acp.clone();
@@ -1154,6 +1235,7 @@ impl LocalHost {
                         if let Ok(mut msgs) = messages_ref.write() {
                             msgs.entry(session_id).or_default().push(sys_msg.clone());
                         }
+                        let _ = db_ref.upsert_message(session_id, &sys_msg);
                         let _ = events_tx.send(SessionEvent::MessageAdded {
                             session_id,
                             message: sys_msg,
@@ -1167,12 +1249,18 @@ impl LocalHost {
                     AcpEvent::TurnCompleted { stop_reason } => {
                         Self::clear_session_permissions(&pending_perms_ref, &events_tx, session_id);
                         if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
-                            if let Ok(mut msgs) = messages_ref.write()
+                            let finalized = if let Ok(mut msgs) = messages_ref.write()
                                 && let Some(list) = msgs.get_mut(&session_id)
                                 && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
                             {
                                 msg.is_streaming = false;
                                 msg.stop_reason = Some(stop_reason.clone());
+                                Some(msg.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = finalized {
+                                let _ = db_ref.upsert_message(session_id, &msg);
                             }
                             let _ = events_tx.send(SessionEvent::TurnCompleted {
                                 session_id,
@@ -1215,21 +1303,7 @@ impl LocalHost {
                                         .or_default()
                                         .push(checkpoint.clone());
                                 }
-                                let snapshot = WorkspaceState {
-                                    projects: projects_ref
-                                        .read()
-                                        .map(|g| g.clone())
-                                        .unwrap_or_default(),
-                                    sessions: sessions_ref
-                                        .read()
-                                        .map(|g| g.clone())
-                                        .unwrap_or_default(),
-                                    turns: turns_ref
-                                        .read()
-                                        .map(|g| g.clone())
-                                        .unwrap_or_default(),
-                                };
-                                let _ = state_store.save(&snapshot);
+                                let _ = db_ref.upsert_turn_checkpoint(session_id, &checkpoint);
                                 let _ = events_tx.send(SessionEvent::TurnCheckpointRecorded {
                                     session_id,
                                     checkpoint,
@@ -1240,18 +1314,25 @@ impl LocalHost {
                     }
                     AcpEvent::Error(err_msg) => {
                         if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
-                            if let Ok(mut msgs) = messages_ref.write()
+                            let finalized = if let Ok(mut msgs) = messages_ref.write()
                                 && let Some(list) = msgs.get_mut(&session_id)
                                 && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
                             {
                                 msg.is_streaming = false;
                                 msg.stop_reason = Some("error".to_string());
+                                Some(msg.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = finalized {
+                                let _ = db_ref.upsert_message(session_id, &msg);
                             }
                         }
                         let error_chat = ChatMessage::error(err_msg.clone());
                         if let Ok(mut msgs) = messages_ref.write() {
                             msgs.entry(session_id).or_default().push(error_chat.clone());
                         }
+                        let _ = db_ref.upsert_message(session_id, &error_chat);
                         let _ = events_tx.send(SessionEvent::MessageAdded {
                             session_id,
                             message: error_chat,
@@ -1273,11 +1354,17 @@ impl LocalHost {
                             guard.remove(&session_id);
                         }
                         if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
-                            if let Ok(mut msgs) = messages_ref.write()
+                            let finalized = if let Ok(mut msgs) = messages_ref.write()
                                 && let Some(list) = msgs.get_mut(&session_id)
                                 && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
                             {
                                 msg.is_streaming = false;
+                                Some(msg.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = finalized {
+                                let _ = db_ref.upsert_message(session_id, &msg);
                             }
                             Self::update_session_status(
                                 &sessions_ref,
@@ -1606,6 +1693,82 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ProtocolError::SessionNotFound(_)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sqlite_persists_messages_checkpoints_and_reconciles_missing_worktrees() {
+        use orchestrator_protocol::{ToolCallItem, ToolCallState};
+
+        let root = temp_dir("sqlite-reconcile");
+        let cfg_path = root.join("config.toml");
+        let repo_dir = root.join("sample-repo");
+        let wt_dir = root.join("managed-worktrees");
+        init_git_repo(&repo_dir);
+
+        let host = LocalHost::with_config_path(cfg_path.clone());
+        let mut cfg = host.get_config().await.unwrap();
+        cfg.worktrees.base_dir = wt_dir;
+        host.save_config(cfg).await.unwrap();
+
+        let project = host.add_project(repo_dir.clone(), None).await.unwrap();
+        let session = host
+            .create_session(CreateSessionRequest {
+                project_id: project.id,
+                name: "persist-test".to_string(),
+                base_branch: None,
+                harness_id: None,
+                permission_mode: Some(PermissionMode::Auto),
+            })
+            .await
+            .unwrap();
+
+        // Persist a rich assistant message (with thoughts + tool call) and turn checkpoint.
+        let mut rich_msg = ChatMessage::assistant_streaming();
+        rich_msg.text = "Completed refactoring.".to_string();
+        rich_msg.thoughts = "Analyzed Cargo.toml first.".to_string();
+        rich_msg.tool_calls.push(ToolCallItem {
+            id: "tc-99".to_string(),
+            title: "Edit src/lib.rs".to_string(),
+            kind: "edit".to_string(),
+            status: ToolCallState::Completed,
+            detail: Some("updated 3 lines".to_string()),
+        });
+        rich_msg.is_streaming = false;
+        rich_msg.stop_reason = Some("end_turn".to_string());
+        host.db.upsert_message(session.id, &rich_msg).unwrap();
+
+        let cp = TurnCheckpoint {
+            turn_number: 1,
+            prompt_summary: "Refactor lib.rs".to_string(),
+            pre_tree: "aaa111".to_string(),
+            post_tree: "bbb222".to_string(),
+        };
+        host.db.upsert_turn_checkpoint(session.id, &cp).unwrap();
+        drop(host);
+
+        // Reload from SQLite and verify messages + checkpoints restored cleanly.
+        let reloaded = LocalHost::with_config_path(cfg_path.clone());
+        let msgs = reloaded.list_messages(session.id).await.unwrap();
+        let restored = msgs.iter().find(|m| m.id == rich_msg.id).expect("message restored");
+        assert_eq!(restored.text, "Completed refactoring.");
+        assert_eq!(restored.thoughts, "Analyzed Cargo.toml first.");
+        assert_eq!(restored.tool_calls.len(), 1);
+        assert_eq!(restored.tool_calls[0].title, "Edit src/lib.rs");
+
+        let turns = reloaded.list_turns(session.id).await.unwrap();
+        assert_eq!(turns, vec![cp]);
+
+        // Externally delete the worktree directory and reload: should flag missing gracefully.
+        std::fs::remove_dir_all(&session.worktree_path).unwrap();
+        drop(reloaded);
+
+        let reconciled = LocalHost::with_config_path(cfg_path);
+        let sessions = reconciled.list_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].worktree_missing);
+        assert_eq!(sessions[0].status, AgentStatus::Error);
 
         let _ = std::fs::remove_dir_all(&root);
     }

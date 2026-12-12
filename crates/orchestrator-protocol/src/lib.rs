@@ -151,6 +151,8 @@ pub struct AgentSessionSummary {
     pub is_dirty: bool,
     #[serde(default)]
     pub changed_files: usize,
+    #[serde(default)]
+    pub worktree_missing: bool,
 }
 
 /// Parameters for creating a new isolated agent session + Git worktree.
