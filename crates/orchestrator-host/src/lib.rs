@@ -9,8 +9,9 @@ use orchestrator_acp::{AcpEvent, AcpSessionHandle};
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, CreateSessionRequest,
     DiffBundle, HostClient, HostId, HostInfo, PendingPermission, PermissionMode, ProjectId,
-    ProjectSummary, ProtocolError, SessionEvent, TurnCheckpoint,
+    ProjectSummary, ProtocolError, SessionEvent, TerminalId, TerminalSummary, TurnCheckpoint,
 };
+use orchestrator_pty::{PtyEvent, PtySession};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,6 +28,11 @@ struct ActiveAcpSession {
     handle: Arc<AcpSessionHandle>,
     active_message_id: Arc<Mutex<Option<Uuid>>>,
     active_turn: Arc<Mutex<Option<InFlightTurn>>>,
+}
+
+struct ActiveTerminal {
+    summary: TerminalSummary,
+    pty: Arc<PtySession>,
 }
 
 struct StoredPermission {
@@ -48,6 +54,7 @@ pub struct LocalHost {
     messages: Arc<RwLock<HashMap<AgentSessionId, Vec<ChatMessage>>>>,
     pending_permissions: Arc<Mutex<HashMap<Uuid, StoredPermission>>>,
     active_acp: Arc<Mutex<HashMap<AgentSessionId, ActiveAcpSession>>>,
+    terminals: Arc<Mutex<HashMap<TerminalId, ActiveTerminal>>>,
     events_tx: broadcast::Sender<SessionEvent>,
 }
 
@@ -56,6 +63,11 @@ impl Drop for LocalHost {
         if let Ok(mut guard) = self.active_acp.lock() {
             for (_, active) in guard.drain() {
                 active.handle.shutdown();
+            }
+        }
+        if let Ok(mut guard) = self.terminals.lock() {
+            for (_, active) in guard.drain() {
+                active.pty.kill();
             }
         }
         if let Some(rt) = self.runtime.take() {
@@ -120,6 +132,7 @@ impl LocalHost {
             messages: Arc::new(RwLock::new(initial_messages)),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             active_acp: Arc::new(Mutex::new(HashMap::new())),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
         }
     }
@@ -280,6 +293,147 @@ impl LocalHost {
 
         orchestrator_git::push_branch(&session.worktree_path, &session.branch)
             .map_err(|err| ProtocolError::Git(err.to_string()))
+    }
+
+    pub fn create_terminal_sync(
+        &self,
+        session_id: AgentSessionId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSummary, ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        let config = self.config_snapshot();
+        let shell = orchestrator_pty::resolve_default_shell(
+            config.external_tools.shell_override.as_deref(),
+        );
+        let shell_name = Path::new(&shell)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shell")
+            .to_string();
+
+        let existing_count = self
+            .terminals
+            .lock()
+            .map(|g| {
+                g.values()
+                    .filter(|t| t.summary.session_id == session_id)
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let terminal_id = TerminalId::new();
+        let title = format!("{shell_name} ({})", existing_count + 1);
+        let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<PtyEvent>();
+
+        let pty = Arc::new(
+            PtySession::spawn(shell.clone(), session.worktree_path.clone(), cols, rows, pty_tx)
+                .map_err(|err| ProtocolError::Terminal(err.to_string()))?,
+        );
+
+        let summary = TerminalSummary {
+            id: terminal_id,
+            session_id,
+            title,
+            shell,
+            cwd: session.worktree_path,
+        };
+
+        if let Ok(mut guard) = self.terminals.lock() {
+            guard.insert(
+                terminal_id,
+                ActiveTerminal {
+                    summary: summary.clone(),
+                    pty,
+                },
+            );
+        }
+
+        let events_tx = self.events_tx.clone();
+        self.rt().spawn(async move {
+            while let Some(ev) = pty_rx.recv().await {
+                match ev {
+                    PtyEvent::Output(data) => {
+                        let _ = events_tx.send(SessionEvent::TerminalOutput {
+                            session_id,
+                            terminal_id,
+                            data,
+                        });
+                    }
+                    PtyEvent::Exited(exit_code) => {
+                        let _ = events_tx.send(SessionEvent::TerminalExited {
+                            session_id,
+                            terminal_id,
+                            exit_code,
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(summary)
+    }
+
+    pub fn list_terminals_sync(&self, session_id: AgentSessionId) -> Vec<TerminalSummary> {
+        self.terminals
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|t| t.summary.session_id == session_id)
+                    .map(|t| t.summary.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn write_terminal_sync(
+        &self,
+        terminal_id: TerminalId,
+        data: &[u8],
+    ) -> Result<(), ProtocolError> {
+        let pty = self
+            .terminals
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&terminal_id).map(|t| t.pty.clone()))
+            .ok_or(ProtocolError::TerminalNotFound(terminal_id))?;
+
+        pty.write(data)
+            .map_err(|err| ProtocolError::Terminal(err.to_string()))
+    }
+
+    pub fn resize_terminal_sync(
+        &self,
+        terminal_id: TerminalId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ProtocolError> {
+        let pty = self
+            .terminals
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&terminal_id).map(|t| t.pty.clone()))
+            .ok_or(ProtocolError::TerminalNotFound(terminal_id))?;
+
+        pty.resize(cols, rows)
+            .map_err(|err| ProtocolError::Terminal(err.to_string()))
+    }
+
+    pub fn close_terminal_sync(&self, terminal_id: TerminalId) -> Result<(), ProtocolError> {
+        if let Ok(mut guard) = self.terminals.lock()
+            && let Some(active) = guard.remove(&terminal_id)
+        {
+            active.pty.kill();
+        }
+        Ok(())
     }
 
     fn refresh_single_worktree_status(
@@ -630,12 +784,24 @@ impl LocalHost {
         session_id: AgentSessionId,
         delete_branch: bool,
     ) -> Result<(), ProtocolError> {
-        // Shut down any live ACP harness subprocess inside this worktree first.
+        // Shut down any live ACP harness subprocess and terminals inside this worktree first.
         Self::clear_session_permissions(&self.pending_permissions, &self.events_tx, session_id);
         if let Ok(mut guard) = self.active_acp.lock()
             && let Some(active) = guard.remove(&session_id)
         {
             active.handle.shutdown();
+        }
+        if let Ok(mut guard) = self.terminals.lock() {
+            let term_ids: Vec<TerminalId> = guard
+                .iter()
+                .filter(|(_, t)| t.summary.session_id == session_id)
+                .map(|(id, _)| *id)
+                .collect();
+            for tid in term_ids {
+                if let Some(active) = guard.remove(&tid) {
+                    active.pty.kill();
+                }
+            }
         }
 
         let session = self
@@ -1295,6 +1461,43 @@ impl HostClient for LocalHost {
 
     async fn push_branch(&self, session_id: AgentSessionId) -> Result<String, ProtocolError> {
         self.push_branch_sync(session_id)
+    }
+
+    async fn create_terminal(
+        &self,
+        session_id: AgentSessionId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSummary, ProtocolError> {
+        self.create_terminal_sync(session_id, cols, rows)
+    }
+
+    async fn list_terminals(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<TerminalSummary>, ProtocolError> {
+        Ok(self.list_terminals_sync(session_id))
+    }
+
+    async fn write_terminal(
+        &self,
+        terminal_id: TerminalId,
+        data: Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        self.write_terminal_sync(terminal_id, &data)
+    }
+
+    async fn resize_terminal(
+        &self,
+        terminal_id: TerminalId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ProtocolError> {
+        self.resize_terminal_sync(terminal_id, cols, rows)
+    }
+
+    async fn close_terminal(&self, terminal_id: TerminalId) -> Result<(), ProtocolError> {
+        self.close_terminal_sync(terminal_id)
     }
 }
 

@@ -4,6 +4,7 @@ use crate::modals::{
     NewAgentModal,
 };
 use crate::settings::{SettingsEvent, SettingsView};
+use crate::terminal_view::TerminalView;
 use crate::theme::{
     DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, HEADER_HEIGHT, SIDEBAR_DEFAULT_WIDTH,
     SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_DEFAULT_HEIGHT, TERMINAL_MAX_HEIGHT,
@@ -22,7 +23,8 @@ use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
     DiffBundle, DiffLineKind, FileChangeStatus, HostInfo, PendingPermission, PermissionMode,
-    ProjectId, ProjectSummary, SessionEvent, ToolCallState, TurnCheckpoint,
+    ProjectId, ProjectSummary, SessionEvent, TerminalId, TerminalSummary, ToolCallState,
+    TurnCheckpoint,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -87,6 +89,12 @@ struct NoticeBanner {
     message: SharedString,
 }
 
+#[derive(Clone)]
+struct TerminalTabEntry {
+    summary: TerminalSummary,
+    view: Entity<TerminalView>,
+}
+
 pub struct OrchestratorShell {
     host: Arc<LocalHost>,
     host_info: HostInfo,
@@ -118,8 +126,8 @@ pub struct OrchestratorShell {
 
     terminal_open: bool,
     terminal_height: Pixels,
-    terminal_tabs: Vec<String>,
-    active_terminal_tab: usize,
+    session_terminals: HashMap<AgentSessionId, Vec<TerminalTabEntry>>,
+    active_terminal_for_session: HashMap<AgentSessionId, TerminalId>,
 
     active_resize: Option<ResizeState>,
     notice: Option<NoticeBanner>,
@@ -198,18 +206,7 @@ impl OrchestratorShell {
         })
         .detach();
 
-        let effective_shell = config
-            .external_tools
-            .shell_override
-            .as_deref()
-            .unwrap_or(&host_info.default_shell);
-        let shell_name = std::path::Path::new(effective_shell)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("zsh")
-            .to_string();
-
-        Self {
+        let mut shell = Self {
             host,
             host_info,
             config,
@@ -236,11 +233,17 @@ impl OrchestratorShell {
             diff_tab: DiffTab::Branch,
             terminal_open: true,
             terminal_height: TERMINAL_DEFAULT_HEIGHT,
-            terminal_tabs: vec![format!("{shell_name} (1)")],
-            active_terminal_tab: 0,
+            session_terminals: HashMap::new(),
+            active_terminal_for_session: HashMap::new(),
             active_resize: None,
             notice: None,
+        };
+
+        if let Some(sid) = active_session_id {
+            shell.ensure_terminal_for_session(sid, cx);
         }
+
+        shell
     }
 
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -395,6 +398,32 @@ impl OrchestratorShell {
                     });
                 }
             }
+            SessionEvent::TerminalOutput {
+                session_id,
+                terminal_id,
+                data,
+            } => {
+                if let Some(tabs) = self.session_terminals.get(&session_id)
+                    && let Some(entry) = tabs.iter().find(|t| t.summary.id == terminal_id)
+                {
+                    entry.view.update(cx, |view, cx| {
+                        view.feed_output(&data, cx);
+                    });
+                }
+            }
+            SessionEvent::TerminalExited {
+                session_id,
+                terminal_id,
+                exit_code,
+            } => {
+                if let Some(tabs) = self.session_terminals.get(&session_id)
+                    && let Some(entry) = tabs.iter().find(|t| t.summary.id == terminal_id)
+                {
+                    entry.view.update(cx, |view, cx| {
+                        view.mark_exited(exit_code, cx);
+                    });
+                }
+            }
             SessionEvent::Error {
                 session_id,
                 message,
@@ -463,6 +492,74 @@ impl OrchestratorShell {
         self.selected_diff_file = None;
         self.notice = None;
         self.reload_active_diff();
+        if self.terminal_open {
+            self.ensure_terminal_for_session(session_id, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_terminal_for_session(
+        &mut self,
+        session_id: AgentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let already_has = self
+            .session_terminals
+            .get(&session_id)
+            .is_some_and(|list| !list.is_empty());
+        if already_has {
+            return;
+        }
+        let _ = self.spawn_terminal_tab(session_id, None, cx);
+    }
+
+    fn spawn_terminal_tab(
+        &mut self,
+        session_id: AgentSessionId,
+        focus_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let summary = self
+            .host
+            .create_terminal_sync(session_id, 100, 16)
+            .map_err(|e| e.to_string())?;
+        let tid = summary.id;
+        let host = self.host.clone();
+        let theme = self.theme;
+        let view = cx.new(|cx| TerminalView::new(tid, host, theme, cx));
+
+        if let Some(window) = focus_window {
+            let handle = view.focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+
+        self.session_terminals
+            .entry(session_id)
+            .or_default()
+            .push(TerminalTabEntry { summary, view });
+        self.active_terminal_for_session.insert(session_id, tid);
+        cx.notify();
+        Ok(())
+    }
+
+    fn close_terminal_tab(
+        &mut self,
+        session_id: AgentSessionId,
+        terminal_id: TerminalId,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.host.close_terminal_sync(terminal_id);
+        if let Some(tabs) = self.session_terminals.get_mut(&session_id) {
+            tabs.retain(|t| t.summary.id != terminal_id);
+            if self.active_terminal_for_session.get(&session_id) == Some(&terminal_id) {
+                if let Some(first) = tabs.first() {
+                    self.active_terminal_for_session
+                        .insert(session_id, first.summary.id);
+                } else {
+                    self.active_terminal_for_session.remove(&session_id);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -736,6 +833,9 @@ impl OrchestratorShell {
                 this.active_session_id = Some(session.id);
                 this.selected_diff_file = None;
                 this.reload_active_diff();
+                if this.terminal_open {
+                    this.ensure_terminal_for_session(session.id, cx);
+                }
                 this.active_modal = None;
                 this.set_info_notice(
                     format!(
@@ -778,6 +878,8 @@ impl OrchestratorShell {
                     this.pending_permissions.remove(deleted_id);
                     this.turns.remove(deleted_id);
                     this.selected_turn.remove(deleted_id);
+                    this.session_terminals.remove(deleted_id);
+                    this.active_terminal_for_session.remove(deleted_id);
                     if this.active_session_id == Some(*deleted_id) {
                         this.active_session_id = this.sessions.first().map(|s| s.id);
                     }
@@ -822,6 +924,11 @@ impl OrchestratorShell {
         cx: &mut Context<Self>,
     ) {
         self.terminal_open = !self.terminal_open;
+        if self.terminal_open
+            && let Some(sid) = self.active_session_id
+        {
+            self.ensure_terminal_for_session(sid, cx);
+        }
         cx.notify();
     }
 
@@ -1022,6 +1129,11 @@ impl OrchestratorShell {
                         move |_, cx| {
                             view_for_term.update(cx, |this, cx| {
                                 this.terminal_open = !this.terminal_open;
+                                if this.terminal_open
+                                    && let Some(sid) = this.active_session_id
+                                {
+                                    this.ensure_terminal_for_session(sid, cx);
+                                }
                                 cx.notify();
                             });
                         },
@@ -2768,31 +2880,25 @@ impl OrchestratorShell {
 
     fn render_terminal_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let view_tab = cx.entity();
         let view_add = cx.entity();
         let view_close = cx.entity();
 
-        let tabs: Vec<TabOption<usize>> = self
-            .terminal_tabs
-            .iter()
-            .enumerate()
-            .map(|(idx, title)| TabOption {
-                id: SharedString::from(format!("term-tab-{idx}")).into(),
-                label: title.clone().into(),
-                value: idx,
-            })
-            .collect();
+        let active_session = self.active_session().cloned();
+        let active_session_id = active_session.as_ref().map(|s| s.id);
 
-        let active_worktree = self
-            .active_session()
-            .map(|s| s.worktree_path.display().to_string())
-            .unwrap_or_else(|| "~".to_string());
+        let tabs: Vec<TerminalTabEntry> = active_session_id
+            .and_then(|sid| self.session_terminals.get(&sid).cloned())
+            .unwrap_or_default();
 
-        let active_tab_title = self
-            .terminal_tabs
-            .get(self.active_terminal_tab)
-            .cloned()
-            .unwrap_or_else(|| "shell".to_string());
+        let active_tid = active_session_id
+            .and_then(|sid| self.active_terminal_for_session.get(&sid).copied())
+            .or_else(|| tabs.first().map(|t| t.summary.id));
+
+        let active_entry = active_tid.and_then(|tid| {
+            tabs.iter()
+                .find(|t| t.summary.id == tid)
+                .cloned()
+        });
 
         div()
             .flex()
@@ -2808,7 +2914,7 @@ impl OrchestratorShell {
                     .items_center()
                     .justify_between()
                     .px(px(12.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .bg(theme.bg_panel)
                     .border_b_1()
                     .border_color(theme.border_subtle)
@@ -2816,91 +2922,177 @@ impl OrchestratorShell {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(theme.text_muted)
                                     .child("TERMINAL"),
                             )
-                            .child(tab_bar(
-                                tabs,
-                                self.active_terminal_tab,
-                                &theme,
-                                move |idx, _, cx| {
-                                    view_tab.update(cx, |this, cx| {
-                                        this.active_terminal_tab = idx;
-                                        cx.notify();
-                                    });
-                                },
-                            ))
+                            .children(tabs.iter().map(|entry| {
+                                let tid = entry.summary.id;
+                                let is_active = Some(tid) == active_tid;
+                                let view_sel = cx.entity();
+                                let view_kill = cx.entity();
+                                let entry_view = entry.view.clone();
+                                let sid = entry.summary.session_id;
+
+                                div()
+                                    .id(SharedString::from(format!("term-tab-{tid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if is_active {
+                                        theme.bg_active
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        theme.border_default
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(move |s| {
+                                        if is_active { s } else { s.bg(theme.bg_hover) }
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let handle = entry_view.focus_handle(cx);
+                                        window.focus(&handle, cx);
+                                        view_sel.update(cx, |this, cx| {
+                                            this.active_terminal_for_session.insert(sid, tid);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(if is_active {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(entry.summary.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("term-close-{tid}")))
+                                            .px(px(3.0))
+                                            .rounded_sm()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .hover(|s| {
+                                                s.bg(theme.diff_del_bg)
+                                                    .text_color(theme.diff_del_text)
+                                            })
+                                            .child("×")
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                view_kill.update(cx, |this, cx| {
+                                                    this.close_terminal_tab(sid, tid, cx);
+                                                });
+                                            }),
+                                    )
+                            }))
+                            .when_some(active_session_id, |el, sid| {
+                                el.child(button(
+                                    "add-term-tab-btn",
+                                    "+",
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Sm,
+                                    &theme,
+                                    move |window, cx| {
+                                        view_add.update(cx, |this, cx| {
+                                            if let Err(err) =
+                                                this.spawn_terminal_tab(sid, Some(window), cx)
+                                            {
+                                                this.set_error_notice(err, cx);
+                                            }
+                                        });
+                                    },
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when_some(active_entry.as_ref(), |el, entry| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(entry.summary.shell.clone()),
+                                )
+                            })
                             .child(button(
-                                "add-term-tab-btn",
-                                "+",
+                                "close-term-drawer-btn",
+                                "Hide",
                                 ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 &theme,
                                 move |_, cx| {
-                                    view_add.update(cx, |this, cx| {
-                                        let shell_name = std::path::Path::new(
-                                            this.effective_shell(),
-                                        )
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("zsh");
-                                        let next_num = this.terminal_tabs.len() + 1;
-                                        this.terminal_tabs
-                                            .push(format!("{shell_name} ({next_num})"));
-                                        this.active_terminal_tab = this.terminal_tabs.len() - 1;
+                                    view_close.update(cx, |this, cx| {
+                                        this.terminal_open = false;
                                         cx.notify();
                                     });
                                 },
                             )),
-                    )
-                    .child(button(
-                        "close-term-drawer-btn",
-                        "Hide",
-                        ButtonVariant::Ghost,
-                        ButtonSize::Sm,
-                        &theme,
-                        move |_, cx| {
-                            view_close.update(cx, |this, cx| {
-                                this.terminal_open = false;
-                                cx.notify();
-                            });
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .id("terminal-body-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .text_size(px(12.0))
-                    .child(
-                        div()
-                            .text_color(theme.diff_add_text)
-                            .child(format!(
-                                "[{active_tab_title}] active shell: {}",
-                                self.effective_shell()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme.text_secondary)
-                            .child(format!("cwd: {active_worktree}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme.text_muted)
-                            .child("Step 1.7 will attach a live PTY + alacritty_terminal canvas running your default shell here."),
                     ),
             )
+            .child(if let Some(entry) = active_entry {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(entry.view)
+                    .into_any_element()
+            } else if let Some(sid) = active_session_id {
+                let view_spawn = cx.entity();
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("No open terminal tabs for this worktree."),
+                    )
+                    .child(button(
+                        "open-first-term-btn",
+                        "+ Open Shell",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |window, cx| {
+                            view_spawn.update(cx, |this, cx| {
+                                if let Err(err) = this.spawn_terminal_tab(sid, Some(window), cx) {
+                                    this.set_error_notice(err, cx);
+                                }
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Select or create an agent worktree to launch an embedded shell.")
+                    .into_any_element()
+            })
     }
 
     fn render_vertical_resize_handle(

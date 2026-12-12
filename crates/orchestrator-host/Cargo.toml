@@ -11,6 +11,7 @@ dirs.workspace = true
 orchestrator-acp.workspace = true
 orchestrator-git.workspace = true
 orchestrator-protocol.workspace = true
+orchestrator-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

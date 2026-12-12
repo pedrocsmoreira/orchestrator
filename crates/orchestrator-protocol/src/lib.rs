@@ -50,6 +50,7 @@ macro_rules! define_id {
 define_id!(HostId);
 define_id!(ProjectId);
 define_id!(AgentSessionId);
+define_id!(TerminalId);
 
 /// Execution permission policy applied to ACP `session/request_permission` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -162,6 +163,16 @@ pub struct CreateSessionRequest {
     pub permission_mode: Option<PermissionMode>,
 }
 
+/// Metadata for a live embedded terminal PTY scoped to an agent worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSummary {
+    pub id: TerminalId,
+    pub session_id: AgentSessionId,
+    pub title: String,
+    pub shell: String,
+    pub cwd: PathBuf,
+}
+
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("session not found: {0}")]
@@ -169,6 +180,9 @@ pub enum ProtocolError {
 
     #[error("project not found: {0}")]
     ProjectNotFound(ProjectId),
+
+    #[error("terminal not found: {0}")]
+    TerminalNotFound(TerminalId),
 
     #[error("project is already registered: {0}")]
     ProjectAlreadyExists(PathBuf),
@@ -178,6 +192,9 @@ pub enum ProtocolError {
 
     #[error("ACP harness error: {0}")]
     Acp(String),
+
+    #[error("terminal error: {0}")]
+    Terminal(String),
 
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
@@ -266,4 +283,26 @@ pub trait HostClient: Send + Sync {
         message: String,
     ) -> Result<String, ProtocolError>;
     async fn push_branch(&self, session_id: AgentSessionId) -> Result<String, ProtocolError>;
+    async fn create_terminal(
+        &self,
+        session_id: AgentSessionId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSummary, ProtocolError>;
+    async fn list_terminals(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<TerminalSummary>, ProtocolError>;
+    async fn write_terminal(
+        &self,
+        terminal_id: TerminalId,
+        data: Vec<u8>,
+    ) -> Result<(), ProtocolError>;
+    async fn resize_terminal(
+        &self,
+        terminal_id: TerminalId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ProtocolError>;
+    async fn close_terminal(&self, terminal_id: TerminalId) -> Result<(), ProtocolError>;
 }

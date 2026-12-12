@@ -1,4 +1,4 @@
-use crate::{AgentSessionId, AgentStatus, TurnCheckpoint};
+use crate::{AgentSessionId, AgentStatus, TerminalId, TurnCheckpoint};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -200,6 +200,16 @@ pub enum SessionEvent {
         session_id: AgentSessionId,
         title: String,
         kind: String,
+    },
+    TerminalOutput {
+        session_id: AgentSessionId,
+        terminal_id: TerminalId,
+        data: Vec<u8>,
+    },
+    TerminalExited {
+        session_id: AgentSessionId,
+        terminal_id: TerminalId,
+        exit_code: Option<i32>,
     },
     Error {
         session_id: AgentSessionId,
