@@ -30,6 +30,7 @@ actions!(
 
 #[derive(Debug, Clone)]
 pub enum TextInputEvent {
+    Change(String),
     Submit(String),
 }
 
@@ -75,11 +76,22 @@ impl TextInput {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_value("", placeholder, theme, cx)
+    }
+
+    pub fn with_value(
+        initial_value: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let content: SharedString = initial_value.into();
+        let end = content.len();
         Self {
             focus_handle: cx.focus_handle(),
-            content: "".into(),
+            content,
             placeholder: placeholder.into(),
-            selected_range: 0..0,
+            selected_range: end..end,
             selection_reversed: false,
             marked_range: None,
             last_layout: None,
@@ -87,6 +99,23 @@ impl TextInput {
             is_selecting: false,
             theme,
         }
+    }
+
+    pub fn value(&self) -> &str {
+        self.content.as_ref()
+    }
+
+    pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let content: SharedString = value.into();
+        let end = content.len();
+        self.content = content;
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.is_selecting = false;
+        cx.notify();
     }
 
     pub fn take_trimmed(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<String> {
@@ -388,6 +417,7 @@ impl EntityInputHandler for TextInput {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Change(self.content.to_string()));
         cx.notify();
     }
 
@@ -412,6 +442,7 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Change(self.content.to_string()));
         cx.notify();
     }
 
@@ -449,6 +480,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Change(self.content.to_string()));
         cx.notify();
     }
 

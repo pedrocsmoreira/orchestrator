@@ -1,3 +1,4 @@
+mod settings;
 mod shell;
 mod theme;
 mod ui;
@@ -16,6 +17,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn seed_demo_host(host: &LocalHost) -> (Vec<ProjectSummary>, Vec<AgentSessionSummary>) {
+    let config = host.config_snapshot();
+    let default_harness_name = config
+        .default_harness()
+        .map(|h| h.name.clone())
+        .unwrap_or_else(|| "Antigravity CLI".to_string());
+    let default_mode = config.defaults.permission_mode;
+    let worktree_base = config.worktrees.base_dir.display().to_string();
+    let branch_prefix = config.worktrees.branch_prefix.clone();
+
     let project_id = ProjectId::new();
     let projects = vec![ProjectSummary {
         id: project_id,
@@ -29,19 +39,19 @@ fn seed_demo_host(host: &LocalHost) -> (Vec<ProjectSummary>, Vec<AgentSessionSum
             id: AgentSessionId::new(),
             project_id,
             name: "acp-client".to_string(),
-            branch: "orchestrator/acp-client".to_string(),
-            worktree_path: PathBuf::from("~/.orchestrator/worktrees/orchestrator/acp-client"),
-            harness_name: "Antigravity CLI".to_string(),
+            branch: format!("{branch_prefix}acp-client"),
+            worktree_path: PathBuf::from(format!("{worktree_base}/orchestrator/acp-client")),
+            harness_name: default_harness_name.clone(),
             status: AgentStatus::Idle,
-            permission_mode: PermissionMode::Edit,
+            permission_mode: default_mode,
         },
         AgentSessionSummary {
             id: AgentSessionId::new(),
             project_id,
             name: "diff-review".to_string(),
-            branch: "orchestrator/diff-review".to_string(),
-            worktree_path: PathBuf::from("~/.orchestrator/worktrees/orchestrator/diff-review"),
-            harness_name: "Antigravity CLI".to_string(),
+            branch: format!("{branch_prefix}diff-review"),
+            worktree_path: PathBuf::from(format!("{worktree_base}/orchestrator/diff-review")),
+            harness_name: default_harness_name,
             status: AgentStatus::AwaitingPermission,
             permission_mode: PermissionMode::Plan,
         },

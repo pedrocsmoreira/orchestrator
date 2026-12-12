@@ -1,0 +1,1367 @@
+use crate::theme::Theme;
+use crate::ui::{ButtonSize, ButtonVariant, TextInput, TextInputEvent, button, tag};
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
+    SharedString, Window, div, prelude::*, px, rgba,
+};
+use orchestrator_host::LocalHost;
+use orchestrator_protocol::{
+    AppConfig, HarnessConfig, IdePreset, PermissionMode, TerminalPreset,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub enum SettingsEvent {
+    Saved(AppConfig),
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Harnesses,
+    Worktrees,
+    ExternalTools,
+    Defaults,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 4] = [
+        SettingsTab::Harnesses,
+        SettingsTab::Worktrees,
+        SettingsTab::ExternalTools,
+        SettingsTab::Defaults,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Harnesses => "ACP Harnesses",
+            SettingsTab::Worktrees => "Worktrees",
+            SettingsTab::ExternalTools => "External Tools",
+            SettingsTab::Defaults => "Defaults",
+        }
+    }
+}
+
+pub struct SettingsView {
+    host: Arc<LocalHost>,
+    theme: Theme,
+    focus_handle: FocusHandle,
+
+    active_tab: SettingsTab,
+    draft: AppConfig,
+    selected_harness_idx: usize,
+    dirty: bool,
+    validation_error: Option<SharedString>,
+    saved_message: Option<SharedString>,
+
+    // Harness editor inputs
+    harness_name_input: Entity<TextInput>,
+    harness_id_input: Entity<TextInput>,
+    harness_cmd_input: Entity<TextInput>,
+    harness_args_input: Entity<TextInput>,
+    harness_env_input: Entity<TextInput>,
+
+    // Worktree inputs
+    worktree_dir_input: Entity<TextInput>,
+    branch_prefix_input: Entity<TextInput>,
+
+    // External tools inputs
+    ide_custom_input: Entity<TextInput>,
+    terminal_custom_input: Entity<TextInput>,
+    shell_override_input: Entity<TextInput>,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+impl SettingsView {
+    pub fn new(host: Arc<LocalHost>, theme: Theme, cx: &mut Context<Self>) -> Self {
+        let draft = host.config_snapshot();
+        let selected_harness_idx = draft
+            .harnesses
+            .iter()
+            .position(|h| h.id == draft.default_harness_id)
+            .unwrap_or(0);
+
+        let initial_harness = draft
+            .harnesses
+            .get(selected_harness_idx)
+            .cloned()
+            .unwrap_or_else(HarnessConfig::antigravity_preset);
+
+        let harness_name_input =
+            cx.new(|cx| TextInput::with_value(initial_harness.name.clone(), "e.g. Antigravity CLI", theme, cx));
+        let harness_id_input =
+            cx.new(|cx| TextInput::with_value(initial_harness.id.clone(), "e.g. antigravity-cli", theme, cx));
+        let harness_cmd_input =
+            cx.new(|cx| TextInput::with_value(initial_harness.command.clone(), "e.g. agy", theme, cx));
+        let harness_args_input = cx.new(|cx| {
+            TextInput::with_value(initial_harness.args.join(" "), "e.g. acp", theme, cx)
+        });
+        let harness_env_input = cx.new(|cx| {
+            TextInput::with_value(
+                format_env_map(&initial_harness.env),
+                "KEY=VALUE, KEY2=VALUE2 (optional)",
+                theme,
+                cx,
+            )
+        });
+
+        let worktree_dir_input = cx.new(|cx| {
+            TextInput::with_value(
+                draft.worktrees.base_dir.display().to_string(),
+                "~/.orchestrator/worktrees",
+                theme,
+                cx,
+            )
+        });
+        let branch_prefix_input = cx.new(|cx| {
+            TextInput::with_value(
+                draft.worktrees.branch_prefix.clone(),
+                "orchestrator/",
+                theme,
+                cx,
+            )
+        });
+
+        let ide_custom_input = cx.new(|cx| {
+            TextInput::with_value(
+                draft.external_tools.ide_custom_command.clone(),
+                "e.g. nvim or /usr/local/bin/my-ide",
+                theme,
+                cx,
+            )
+        });
+        let terminal_custom_input = cx.new(|cx| {
+            TextInput::with_value(
+                draft.external_tools.terminal_custom_command.clone(),
+                "e.g. open -a Warp",
+                theme,
+                cx,
+            )
+        });
+        let shell_override_input = cx.new(|cx| {
+            TextInput::with_value(
+                draft
+                    .external_tools
+                    .shell_override
+                    .clone()
+                    .unwrap_or_default(),
+                "Leave blank to use machine default ($SHELL)",
+                theme,
+                cx,
+            )
+        });
+
+        // Subscribe all form fields so draft state stays live as the user edits.
+        cx.subscribe(&harness_name_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
+                    h.name = val.clone();
+                }
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&harness_id_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
+                    let was_default = this.draft.default_harness_id == h.id;
+                    h.id = val.trim().to_string();
+                    if was_default {
+                        this.draft.default_harness_id = h.id.clone();
+                    }
+                }
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&harness_cmd_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
+                    h.command = val.trim().to_string();
+                }
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&harness_args_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
+                    h.args = parse_args(val);
+                }
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&harness_env_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                match parse_env_map(val) {
+                    Ok(env) => {
+                        if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
+                            h.env = env;
+                        }
+                        this.validation_error = None;
+                    }
+                    Err(err) => {
+                        this.validation_error = Some(err.into());
+                    }
+                }
+                this.dirty = true;
+                this.saved_message = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&worktree_dir_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                this.draft.worktrees.base_dir = PathBuf::from(val.trim());
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&branch_prefix_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                this.draft.worktrees.branch_prefix = val.trim().to_string();
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&ide_custom_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                this.draft.external_tools.ide_custom_command = val.clone();
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&terminal_custom_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                this.draft.external_tools.terminal_custom_command = val.clone();
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&shell_override_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(val) = ev {
+                let trimmed = val.trim();
+                this.draft.external_tools.shell_override = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                this.mark_dirty(cx);
+            }
+        })
+        .detach();
+
+        Self {
+            host,
+            theme,
+            focus_handle: cx.focus_handle(),
+            active_tab: SettingsTab::Harnesses,
+            draft,
+            selected_harness_idx,
+            dirty: false,
+            validation_error: None,
+            saved_message: None,
+            harness_name_input,
+            harness_id_input,
+            harness_cmd_input,
+            harness_args_input,
+            harness_env_input,
+            worktree_dir_input,
+            branch_prefix_input,
+            ide_custom_input,
+            terminal_custom_input,
+            shell_override_input,
+        }
+    }
+
+    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.saved_message = None;
+        self.validation_error = None;
+        cx.notify();
+    }
+
+    fn sync_selected_harness_inputs(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.draft.harnesses.get(self.selected_harness_idx).cloned() {
+            self.harness_name_input
+                .update(cx, |input, cx| input.set_value(h.name, cx));
+            self.harness_id_input
+                .update(cx, |input, cx| input.set_value(h.id, cx));
+            self.harness_cmd_input
+                .update(cx, |input, cx| input.set_value(h.command, cx));
+            self.harness_args_input
+                .update(cx, |input, cx| input.set_value(h.args.join(" "), cx));
+            self.harness_env_input
+                .update(cx, |input, cx| input.set_value(format_env_map(&h.env), cx));
+        }
+    }
+
+    fn sync_all_inputs(&mut self, cx: &mut Context<Self>) {
+        self.sync_selected_harness_inputs(cx);
+        let worktree_dir = self.draft.worktrees.base_dir.display().to_string();
+        let branch_prefix = self.draft.worktrees.branch_prefix.clone();
+        let ide_custom = self.draft.external_tools.ide_custom_command.clone();
+        let term_custom = self.draft.external_tools.terminal_custom_command.clone();
+        let shell_override = self
+            .draft
+            .external_tools
+            .shell_override
+            .clone()
+            .unwrap_or_default();
+
+        self.worktree_dir_input
+            .update(cx, |i, cx| i.set_value(worktree_dir, cx));
+        self.branch_prefix_input
+            .update(cx, |i, cx| i.set_value(branch_prefix, cx));
+        self.ide_custom_input
+            .update(cx, |i, cx| i.set_value(ide_custom, cx));
+        self.terminal_custom_input
+            .update(cx, |i, cx| i.set_value(term_custom, cx));
+        self.shell_override_input
+            .update(cx, |i, cx| i.set_value(shell_override, cx));
+    }
+
+    fn select_harness(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.draft.harnesses.len() {
+            self.selected_harness_idx = idx;
+            self.sync_selected_harness_inputs(cx);
+            cx.notify();
+        }
+    }
+
+    fn add_harness_preset(&mut self, mut preset: HarnessConfig, cx: &mut Context<Self>) {
+        let base_id = preset.id.clone();
+        let mut candidate = base_id.clone();
+        let mut suffix = 2usize;
+        while self.draft.harnesses.iter().any(|h| h.id == candidate) {
+            candidate = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        if candidate != base_id {
+            preset.name = format!("{} ({})", preset.name, suffix - 1);
+            preset.id = candidate;
+        }
+
+        self.draft.harnesses.push(preset);
+        self.selected_harness_idx = self.draft.harnesses.len() - 1;
+        self.sync_selected_harness_inputs(cx);
+        self.mark_dirty(cx);
+    }
+
+    fn delete_selected_harness(&mut self, cx: &mut Context<Self>) {
+        if self.draft.harnesses.len() <= 1 {
+            self.validation_error =
+                Some("At least one ACP harness must remain configured.".into());
+            cx.notify();
+            return;
+        }
+
+        let removed = self.draft.harnesses.remove(self.selected_harness_idx);
+        if self.selected_harness_idx >= self.draft.harnesses.len() {
+            self.selected_harness_idx = self.draft.harnesses.len() - 1;
+        }
+        if self.draft.default_harness_id == removed.id {
+            self.draft.default_harness_id = self.draft.harnesses[0].id.clone();
+        }
+        self.sync_selected_harness_inputs(cx);
+        self.mark_dirty(cx);
+    }
+
+    fn set_selected_as_default(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.draft.harnesses.get(self.selected_harness_idx) {
+            self.draft.default_harness_id = h.id.clone();
+            self.mark_dirty(cx);
+        }
+    }
+
+    fn reset_draft(&mut self, cx: &mut Context<Self>) {
+        self.draft = self.host.config_snapshot();
+        self.selected_harness_idx = self
+            .draft
+            .harnesses
+            .iter()
+            .position(|h| h.id == self.draft.default_harness_id)
+            .unwrap_or(0);
+        self.dirty = false;
+        self.validation_error = None;
+        self.saved_message = None;
+        self.sync_all_inputs(cx);
+        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        // Re-validate env field text explicitly in case the user typed invalid KEY=VAL syntax.
+        let env_raw = self.harness_env_input.read(cx).value().to_string();
+        if let Err(err) = parse_env_map(&env_raw) {
+            self.validation_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+
+        if let Err(err) = self.draft.validate() {
+            self.validation_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+
+        match self.host.save_config_sync(self.draft.clone()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.validation_error = None;
+                self.saved_message = Some(
+                    format!("Saved to {}", self.host.config_path().display()).into(),
+                );
+                cx.emit(SettingsEvent::Saved(self.draft.clone()));
+                cx.notify();
+            }
+            Err(err) => {
+                self.validation_error = Some(err.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn field_group(
+        &self,
+        label: &'static str,
+        hint: impl Into<SharedString>,
+        input: Entity<TextInput>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_primary)
+                    .child(label),
+            )
+            .child(input)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(hint.into()),
+            )
+    }
+
+    fn render_harnesses_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let selected_idx = self.selected_harness_idx;
+        let default_id = self.draft.default_harness_id.clone();
+        let can_delete = self.draft.harnesses.len() > 1;
+        let selected_is_default = self
+            .draft
+            .harnesses
+            .get(selected_idx)
+            .map(|h| h.id == default_id)
+            .unwrap_or(false);
+
+        let view_agy = cx.entity();
+        let view_claude = cx.entity();
+        let view_codex = cx.entity();
+        let view_custom = cx.entity();
+        let view_set_default = cx.entity();
+        let view_delete = cx.entity();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child("ACP Harnesses"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Configure any ACP-compatible agent CLI. No harness-specific code required."),
+                    ),
+            )
+            .child(
+                // Quick-add preset bar
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Add preset:"),
+                    )
+                    .child(button(
+                        "add-preset-agy",
+                        "+ Antigravity CLI",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_agy.update(cx, |this, cx| {
+                                this.add_harness_preset(HarnessConfig::antigravity_preset(), cx);
+                            });
+                        },
+                    ))
+                    .child(button(
+                        "add-preset-claude",
+                        "+ Claude Code",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_claude.update(cx, |this, cx| {
+                                this.add_harness_preset(HarnessConfig::claude_code_preset(), cx);
+                            });
+                        },
+                    ))
+                    .child(button(
+                        "add-preset-codex",
+                        "+ Codex",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_codex.update(cx, |this, cx| {
+                                this.add_harness_preset(HarnessConfig::codex_preset(), cx);
+                            });
+                        },
+                    ))
+                    .child(button(
+                        "add-preset-custom",
+                        "+ Custom ACP",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_custom.update(cx, |this, cx| {
+                                this.add_harness_preset(
+                                    HarnessConfig {
+                                        id: "custom-acp".to_string(),
+                                        name: "Custom ACP Agent".to_string(),
+                                        command: "".to_string(),
+                                        args: Vec::new(),
+                                        env: BTreeMap::new(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        },
+                    )),
+            )
+            .child(
+                // Configured harness selector list
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .children(self.draft.harnesses.iter().enumerate().map(|(idx, harness)| {
+                        let is_selected = idx == selected_idx;
+                        let is_default = harness.id == default_id;
+                        let view = cx.entity();
+
+                        div()
+                            .id(SharedString::from(format!("settings-harness-row-{idx}")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                theme.bg_active
+                            } else {
+                                theme.bg_panel
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.accent
+                            } else {
+                                theme.border_subtle
+                            })
+                            .hover(move |s| if is_selected { s } else { s.bg(theme.bg_hover) })
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.select_harness(idx, cx));
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text_primary)
+                                            .child(if harness.name.is_empty() {
+                                                "(unnamed harness)".to_string()
+                                            } else {
+                                                harness.name.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("$ {}", harness.command_preview())),
+                                    ),
+                            )
+                            .child(if is_default {
+                                div().child(tag(
+                                    "Default",
+                                    theme.accent_soft,
+                                    theme.text_primary,
+                                    theme.accent,
+                                ))
+                            } else {
+                                div()
+                            })
+                    })),
+            )
+            .child(
+                // Selected harness form editor
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(14.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("SELECTED HARNESS DETAILS"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(!selected_is_default, |el| {
+                                        el.child(button(
+                                            "set-default-harness-btn",
+                                            "Set as Default",
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            &theme,
+                                            move |_, cx| {
+                                                view_set_default.update(cx, |this, cx| {
+                                                    this.set_selected_as_default(cx);
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .when(can_delete, |el| {
+                                        el.child(button(
+                                            "delete-harness-btn",
+                                            "Delete",
+                                            ButtonVariant::Danger,
+                                            ButtonSize::Sm,
+                                            &theme,
+                                            move |_, cx| {
+                                                view_delete.update(cx, |this, cx| {
+                                                    this.delete_selected_harness(cx);
+                                                });
+                                            },
+                                        ))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(div().flex_1().child(self.field_group(
+                                "Display Name",
+                                "Shown in the sidebar and session header",
+                                self.harness_name_input.clone(),
+                            )))
+                            .child(div().flex_1().child(self.field_group(
+                                "Harness ID",
+                                "Unique identifier stored in config.toml",
+                                self.harness_id_input.clone(),
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(div().flex_1().child(self.field_group(
+                                "Executable Command",
+                                "Binary on PATH or full path (e.g. agy)",
+                                self.harness_cmd_input.clone(),
+                            )))
+                            .child(div().flex_1().child(self.field_group(
+                                "Arguments",
+                                "Space-separated flags/subcommands (e.g. acp)",
+                                self.harness_args_input.clone(),
+                            ))),
+                    )
+                    .child(self.field_group(
+                        "Environment Variables",
+                        "Optional comma-separated pairs (e.g. RUST_LOG=info, FOO=bar)",
+                        self.harness_env_input.clone(),
+                    )),
+            )
+    }
+
+    fn render_worktrees_tab(&self) -> impl IntoElement {
+        let theme = self.theme;
+        let preview_path = format!(
+            "{}/my-repo/{}example-task",
+            self.draft.worktrees.base_dir.display(),
+            self.draft.worktrees.branch_prefix
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child("Git Worktrees"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Each agent runs in an isolated Git worktree (T3Code-style) so parallel agents never collide."),
+                    ),
+            )
+            .child(self.field_group(
+                "Managed Worktree Directory",
+                "Base folder where isolated per-agent worktrees are created (supports ~)",
+                self.worktree_dir_input.clone(),
+            ))
+            .child(self.field_group(
+                "Branch Prefix",
+                "Prefix automatically prepended to newly created agent branches",
+                self.branch_prefix_input.clone(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("WORKTREE PATH PREVIEW"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.diff_add_text)
+                            .child(preview_path),
+                    ),
+            )
+    }
+
+    fn render_external_tools_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let active_ide = self.draft.external_tools.ide_preset;
+        let active_term = self.draft.external_tools.terminal_preset;
+        let resolved_ide = self.draft.external_tools.resolved_ide_command();
+        let detected_shell = self.host.info().default_shell.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child("External Tools & Shell"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Configure how worktrees open in your IDE or external terminal, and optionally override the embedded terminal shell."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Preferred IDE / Editor (Open in IDE)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(IdePreset::ALL.into_iter().map(|preset| {
+                                let is_selected = preset == active_ide;
+                                let view = cx.entity();
+                                button(
+                                    SharedString::from(format!("ide-preset-{}", preset.label())),
+                                    preset.label(),
+                                    if is_selected {
+                                        ButtonVariant::Active
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    ButtonSize::Sm,
+                                    &theme,
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.draft.external_tools.ide_preset = preset;
+                                            this.mark_dirty(cx);
+                                        });
+                                    },
+                                )
+                            })),
+                    )
+                    .when(active_ide == IdePreset::Custom, |el| {
+                        el.child(self.field_group(
+                            "Custom IDE Command",
+                            "Executable launched with the worktree path as argument",
+                            self.ide_custom_input.clone(),
+                        ))
+                    })
+                    .when(active_ide != IdePreset::Custom, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(format!("Will launch: {} <worktree-path>", resolved_ide)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Preferred External Terminal"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(TerminalPreset::ALL.into_iter().map(|preset| {
+                                let is_selected = preset == active_term;
+                                let view = cx.entity();
+                                button(
+                                    SharedString::from(format!("term-preset-{}", preset.label())),
+                                    preset.label(),
+                                    if is_selected {
+                                        ButtonVariant::Active
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    ButtonSize::Sm,
+                                    &theme,
+                                    move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.draft.external_tools.terminal_preset = preset;
+                                            this.mark_dirty(cx);
+                                        });
+                                    },
+                                )
+                            })),
+                    )
+                    .when(active_term == TerminalPreset::Custom, |el| {
+                        el.child(self.field_group(
+                            "Custom External Terminal Command",
+                            "Command invoked to open a new external terminal in the worktree",
+                            self.terminal_custom_input.clone(),
+                        ))
+                    }),
+            )
+            .child(self.field_group(
+                "Embedded Terminal Shell Override",
+                format!(
+                    "Leave blank to automatically spawn this machine's default login shell ({detected_shell})"
+                ),
+                self.shell_override_input.clone(),
+            ))
+    }
+
+    fn render_defaults_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let active_mode = self.draft.defaults.permission_mode;
+        let config_path = self.host.config_path().display().to_string();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child("Defaults & Storage"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Default behavior applied when spinning up new agent sessions."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Default Permission Mode"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(PermissionMode::ALL.into_iter().map(|mode| {
+                                let is_selected = mode == active_mode;
+                                let view = cx.entity();
+
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "default-perm-{}",
+                                        mode.label()
+                                    )))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if is_selected {
+                                        theme.bg_active
+                                    } else {
+                                        theme.bg_panel
+                                    })
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .hover(move |s| {
+                                        if is_selected { s } else { s.bg(theme.bg_hover) }
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.draft.defaults.permission_mode = mode;
+                                            this.mark_dirty(cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(mode.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(mode.description()),
+                                            ),
+                                    )
+                                    .child(if is_selected {
+                                        div().child(tag(
+                                            "Selected",
+                                            theme.accent_soft,
+                                            theme.text_primary,
+                                            theme.accent,
+                                        ))
+                                    } else {
+                                        div()
+                                    })
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("CONFIG FILE LOCATION"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(config_path),
+                    ),
+            )
+    }
+}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let view_close_backdrop = cx.entity();
+        let view_close_btn = cx.entity();
+        let view_reset = cx.entity();
+        let view_save = cx.entity();
+
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                view_close_backdrop.update(cx, |_, cx| {
+                    cx.emit(SettingsEvent::Closed);
+                });
+            })
+            .child(
+                // Stop clicks inside the dialog card from closing the backdrop.
+                div()
+                    .id("settings-modal-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(860.0))
+                    .h(px(600.0))
+                    .bg(theme.bg_app)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        // Modal Header
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .bg(theme.bg_sidebar)
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Settings"),
+                                    )
+                                    .when(self.dirty, |el| {
+                                        el.child(tag(
+                                            "Unsaved",
+                                            theme.bg_elevated,
+                                            theme.status_attention,
+                                            theme.status_attention,
+                                        ))
+                                    }),
+                            )
+                            .child(button(
+                                "settings-close-top-btn",
+                                "Close (Esc)",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_close_btn.update(cx, |_, cx| {
+                                        cx.emit(SettingsEvent::Closed);
+                                    });
+                                },
+                            )),
+                    )
+                    .child(
+                        // Modal Body: Left nav rail + Right scrollable content
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .w(px(180.0))
+                                    .p(px(10.0))
+                                    .gap(px(4.0))
+                                    .bg(theme.bg_sidebar)
+                                    .border_r_1()
+                                    .border_color(theme.border_subtle)
+                                    .children(SettingsTab::ALL.into_iter().map(|tab| {
+                                        let is_active = tab == self.active_tab;
+                                        let view = cx.entity();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-tab-{}",
+                                                tab.label()
+                                            )))
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .bg(if is_active {
+                                                theme.bg_active
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .text_color(if is_active {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .hover(move |s| {
+                                                if is_active {
+                                                    s
+                                                } else {
+                                                    s.bg(theme.bg_hover)
+                                                        .text_color(theme.text_primary)
+                                                }
+                                            })
+                                            .child(tab.label())
+                                            .on_click(move |_, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.active_tab = tab;
+                                                    cx.notify();
+                                                });
+                                            })
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-body-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p(px(20.0))
+                                    .child(match self.active_tab {
+                                        SettingsTab::Harnesses => {
+                                            self.render_harnesses_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Worktrees => {
+                                            self.render_worktrees_tab().into_any_element()
+                                        }
+                                        SettingsTab::ExternalTools => {
+                                            self.render_external_tools_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Defaults => {
+                                            self.render_defaults_tab(cx).into_any_element()
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        // Modal Footer: Status / Validation + Reset / Save
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .bg(theme.bg_sidebar)
+                            .border_t_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .child(if let Some(err) = &self.validation_error {
+                                        div().text_color(theme.diff_del_text).child(err.clone())
+                                    } else if let Some(saved) = &self.saved_message {
+                                        div().text_color(theme.diff_add_text).child(saved.clone())
+                                    } else {
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .child("Changes are persisted to config.toml on Save.")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(button(
+                                        "settings-reset-btn",
+                                        "Reset",
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Md,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_reset.update(cx, |this, cx| {
+                                                this.reset_draft(cx);
+                                            });
+                                        },
+                                    ))
+                                    .child(button(
+                                        "settings-save-btn",
+                                        "Save Changes",
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Md,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_save.update(cx, |this, cx| {
+                                                this.save(cx);
+                                            });
+                                        },
+                                    )),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn parse_args(input: &str) -> Vec<String> {
+    input
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn format_env_map(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_env_map(input: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(map);
+    }
+
+    for part in trimmed.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = entry.split_once('=') else {
+            return Err(format!(
+                "Invalid environment entry '{entry}'. Expected KEY=VALUE."
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("Environment variable key cannot be empty.".to_string());
+        }
+        map.insert(key.to_string(), val.trim().to_string());
+    }
+
+    Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_map_round_trips_and_validates() {
+        let parsed = parse_env_map("RUST_LOG=debug, API_MODE=acp").unwrap();
+        assert_eq!(parsed.get("RUST_LOG").map(String::as_str), Some("debug"));
+        assert_eq!(parsed.get("API_MODE").map(String::as_str), Some("acp"));
+        assert_eq!(format_env_map(&parsed), "API_MODE=acp, RUST_LOG=debug");
+
+        assert!(parse_env_map("").unwrap().is_empty());
+        assert!(parse_env_map("INVALID_ENTRY").is_err());
+        assert!(parse_env_map("=value").is_err());
+    }
+}

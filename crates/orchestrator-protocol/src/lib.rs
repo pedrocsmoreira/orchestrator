@@ -1,3 +1,10 @@
+pub mod config;
+
+pub use config::{
+    AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
+    WorktreeConfig,
+};
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -134,6 +141,12 @@ pub enum ProtocolError {
     #[error("project not found: {0}")]
     ProjectNotFound(ProjectId),
 
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("I/O error: {0}")]
+    Io(String),
+
     #[error("transport error: {0}")]
     Transport(String),
 
@@ -146,6 +159,8 @@ pub enum ProtocolError {
 #[async_trait]
 pub trait HostClient: Send + Sync {
     async fn host_info(&self) -> Result<HostInfo, ProtocolError>;
+    async fn get_config(&self) -> Result<AppConfig, ProtocolError>;
+    async fn save_config(&self, config: AppConfig) -> Result<(), ProtocolError>;
     async fn list_projects(&self) -> Result<Vec<ProjectSummary>, ProtocolError>;
     async fn list_sessions(&self) -> Result<Vec<AgentSessionSummary>, ProtocolError>;
     async fn set_permission_mode(

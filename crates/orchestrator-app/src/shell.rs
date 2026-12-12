@@ -1,3 +1,4 @@
+use crate::settings::{SettingsEvent, SettingsView};
 use crate::theme::{
     DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, HEADER_HEIGHT, SIDEBAR_DEFAULT_WIDTH,
     SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_DEFAULT_HEIGHT, TERMINAL_MAX_HEIGHT,
@@ -14,8 +15,8 @@ use gpui::{
 };
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
-    AgentSessionId, AgentSessionSummary, AgentStatus, HostClient, HostInfo, PermissionMode,
-    ProjectSummary,
+    AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, HostClient, HostInfo,
+    PermissionMode, ProjectSummary,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +27,8 @@ actions!(
         ToggleSidebar,
         ToggleDiffPanel,
         ToggleTerminal,
+        OpenSettings,
+        CloseModal,
         CloseWindow,
         Quit,
     ]
@@ -36,6 +39,8 @@ pub fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-d", ToggleDiffPanel, None),
         KeyBinding::new("cmd-j", ToggleTerminal, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("escape", CloseModal, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
@@ -70,6 +75,7 @@ struct DemoMessage {
 pub struct OrchestratorShell {
     host: Arc<LocalHost>,
     host_info: HostInfo,
+    config: AppConfig,
     projects: Vec<ProjectSummary>,
     sessions: Vec<AgentSessionSummary>,
     active_session_id: Option<AgentSessionId>,
@@ -77,6 +83,7 @@ pub struct OrchestratorShell {
 
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
+    settings_modal: Option<Entity<SettingsView>>,
     theme: Theme,
 
     sidebar_open: bool,
@@ -104,6 +111,7 @@ impl OrchestratorShell {
     ) -> Self {
         let theme = Theme::dark();
         let host_info = host.info().clone();
+        let config = host.config_snapshot();
         let active_session_id = sessions.first().map(|s| s.id);
 
         let mut messages = HashMap::new();
@@ -137,12 +145,18 @@ impl OrchestratorShell {
         });
 
         cx.subscribe(&composer, |this, _input, event: &TextInputEvent, cx| {
-            let TextInputEvent::Submit(text) = event;
-            this.append_user_message(text.clone(), cx);
+            if let TextInputEvent::Submit(text) = event {
+                this.append_user_message(text.clone(), cx);
+            }
         })
         .detach();
 
-        let shell_name = std::path::Path::new(&host_info.default_shell)
+        let effective_shell = config
+            .external_tools
+            .shell_override
+            .as_deref()
+            .unwrap_or(&host_info.default_shell);
+        let shell_name = std::path::Path::new(effective_shell)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("zsh")
@@ -151,12 +165,14 @@ impl OrchestratorShell {
         Self {
             host,
             host_info,
+            config,
             projects,
             sessions,
             active_session_id,
             messages,
             focus_handle: cx.focus_handle(),
             composer,
+            settings_modal: None,
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -254,6 +270,61 @@ impl OrchestratorShell {
         cx.notify();
     }
 
+    fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_modal.is_some() {
+            return;
+        }
+        let host = self.host.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| SettingsView::new(host, theme, cx));
+
+        cx.subscribe(&modal, |this, _, event: &SettingsEvent, cx| match event {
+            SettingsEvent::Saved(new_config) => {
+                this.config = new_config.clone();
+                if let Some(default_harness) = new_config.default_harness() {
+                    this.status_notice = Some(
+                        format!(
+                            "Settings saved • Default harness: {} ({}) • IDE: {}",
+                            default_harness.name,
+                            default_harness.command_preview(),
+                            new_config.external_tools.ide_preset.label()
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+            }
+            SettingsEvent::Closed => {
+                this.settings_modal = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let modal_focus = modal.focus_handle(cx);
+        window.focus(&modal_focus, cx);
+        self.settings_modal = Some(modal);
+        cx.notify();
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_modal(window, cx);
+    }
+
+    fn on_close_modal(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_modal.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn effective_shell(&self) -> &str {
+        self.config
+            .external_tools
+            .shell_override
+            .as_deref()
+            .unwrap_or(&self.host_info.default_shell)
+    }
+
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _cx: &mut Context<Self>) {
         window.remove_window();
     }
@@ -302,7 +373,7 @@ impl OrchestratorShell {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let shell_name = std::path::Path::new(&self.host_info.default_shell)
+        let shell_name = std::path::Path::new(self.effective_shell())
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("zsh")
@@ -311,6 +382,9 @@ impl OrchestratorShell {
         let sidebar_open = self.sidebar_open;
         let diff_open = self.diff_open;
         let terminal_open = self.terminal_open;
+        let settings_open = self.settings_modal.is_some();
+        let ide_label = format!("Open in {}", self.config.external_tools.ide_preset.label());
+        let term_label = self.config.external_tools.terminal_preset.label();
 
         let view_for_sidebar = cx.entity();
         let view_for_ide = cx.entity();
@@ -379,29 +453,37 @@ impl OrchestratorShell {
                     .gap(px(6.0))
                     .child(button(
                         "open-ide-btn",
-                        "Open in IDE",
+                        ide_label,
                         ButtonVariant::Secondary,
                         ButtonSize::Sm,
                         &theme,
                         move |_, cx| {
                             view_for_ide.update(cx, |this, cx| {
-                                this.status_notice =
-                                    Some("Open in IDE will launch your configured editor in Step 1.3.".into());
+                                let cmd = this.config.external_tools.resolved_ide_command();
+                                this.status_notice = Some(
+                                    format!(
+                                        "Open in IDE (configured: `{cmd}`) will launch on real worktrees in Step 1.3."
+                                    )
+                                    .into(),
+                                );
                                 cx.notify();
                             });
                         },
                     ))
                     .child(button(
                         "open-ext-term-btn",
-                        "External Terminal",
+                        format!("Terminal: {term_label}"),
                         ButtonVariant::Secondary,
                         ButtonSize::Sm,
                         &theme,
                         move |_, cx| {
                             view_for_ext_term.update(cx, |this, cx| {
                                 this.status_notice = Some(
-                                    "Open in External Terminal will be wired to worktrees in Step 1.3."
-                                        .into(),
+                                    format!(
+                                        "External terminal ({}) will open in real worktrees in Step 1.3.",
+                                        this.config.external_tools.terminal_preset.label()
+                                    )
+                                    .into(),
                                 );
                                 cx.notify();
                             });
@@ -444,16 +526,16 @@ impl OrchestratorShell {
                     .child(button(
                         "settings-btn",
                         "Settings",
-                        ButtonVariant::Secondary,
+                        if settings_open {
+                            ButtonVariant::Active
+                        } else {
+                            ButtonVariant::Secondary
+                        },
                         ButtonSize::Sm,
                         &theme,
-                        move |_, cx| {
+                        move |window, cx| {
                             view_for_settings.update(cx, |this, cx| {
-                                this.status_notice = Some(
-                                    "Config UI (harnesses, IDE, terminal, worktree root) arrives in Step 1.2."
-                                        .into(),
-                                );
-                                cx.notify();
+                                this.open_settings_modal(window, cx);
                             });
                         },
                     )),
@@ -634,7 +716,7 @@ impl OrchestratorShell {
                     .border_color(theme.border_subtle)
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
-                    .child("⌘B Sidebar • ⌘⇧D Diff • ⌘J Terminal"),
+                    .child("⌘B Sidebar • ⌘⇧D Diff • ⌘J Term • ⌘, Settings"),
             )
     }
 
@@ -1098,8 +1180,8 @@ impl OrchestratorShell {
                         div()
                             .text_color(theme.diff_add_text)
                             .child(format!(
-                                "[{active_tab_title}] default shell: {}",
-                                self.host_info.default_shell
+                                "[{active_tab_title}] active shell: {}",
+                                self.effective_shell()
                             )),
                     )
                     .child(
@@ -1201,6 +1283,7 @@ impl Render for OrchestratorShell {
         let theme = self.theme;
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1210,6 +1293,8 @@ impl Render for OrchestratorShell {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_diff_panel))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_close_modal))
             .on_action(cx.listener(Self::close_window))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1255,5 +1340,6 @@ impl Render for OrchestratorShell {
                         .child(self.render_diff_panel(cx))
                     }),
             )
+            .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
     }
 }

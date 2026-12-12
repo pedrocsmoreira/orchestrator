@@ -7,6 +7,7 @@ pub enum ButtonVariant {
     Secondary,
     Ghost,
     Active,
+    Danger,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,12 @@ pub fn button(
             theme.accent_soft,
             theme.accent,
             theme.text_primary,
+        ),
+        ButtonVariant::Danger => (
+            theme.diff_del_bg,
+            theme.status_error,
+            theme.status_error,
+            theme.diff_del_text,
         ),
     };
 
