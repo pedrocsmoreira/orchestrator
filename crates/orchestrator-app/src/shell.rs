@@ -21,7 +21,8 @@ use gpui::{
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
-    HostClient, HostInfo, PermissionMode, ProjectId, ProjectSummary, SessionEvent, ToolCallState,
+    HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary, SessionEvent,
+    ToolCallState,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -94,6 +95,7 @@ pub struct OrchestratorShell {
     sessions: Vec<AgentSessionSummary>,
     active_session_id: Option<AgentSessionId>,
     messages: HashMap<AgentSessionId, Vec<ChatMessage>>,
+    pending_permissions: HashMap<AgentSessionId, Vec<PendingPermission>>,
     expanded_thoughts: HashSet<Uuid>,
     expanded_tools: HashSet<String>,
 
@@ -131,8 +133,13 @@ impl OrchestratorShell {
         let active_session_id = sessions.first().map(|s| s.id);
 
         let mut messages = HashMap::new();
+        let mut pending_permissions = HashMap::new();
         for session in &sessions {
             messages.insert(session.id, host.messages_snapshot(session.id));
+            let perms = host.pending_permissions_snapshot(session.id);
+            if !perms.is_empty() {
+                pending_permissions.insert(session.id, perms);
+            }
         }
 
         let composer = cx.new(|cx| {
@@ -185,6 +192,7 @@ impl OrchestratorShell {
             sessions,
             active_session_id,
             messages,
+            pending_permissions,
             expanded_thoughts: HashSet::new(),
             expanded_tools: HashSet::new(),
             focus_handle: cx.focus_handle(),
@@ -288,8 +296,54 @@ impl OrchestratorShell {
                     msg.is_streaming = false;
                     msg.stop_reason = Some(stop_reason);
                 }
+                self.pending_permissions.remove(&session_id);
                 if self.active_session_id == Some(session_id) {
                     self.notice = None;
+                }
+            }
+            SessionEvent::PermissionRequested { request } => {
+                let sid = request.session_id;
+                let list = self.pending_permissions.entry(sid).or_default();
+                if !list.iter().any(|p| p.request_id == request.request_id) {
+                    list.push(request);
+                }
+            }
+            SessionEvent::PermissionResolved {
+                session_id,
+                request_id,
+                approved,
+                label,
+            } => {
+                if let Some(list) = self.pending_permissions.get_mut(&session_id) {
+                    list.retain(|p| p.request_id != request_id);
+                    if list.is_empty() {
+                        self.pending_permissions.remove(&session_id);
+                    }
+                }
+                if self.active_session_id == Some(session_id) {
+                    self.notice = Some(NoticeBanner {
+                        is_error: false,
+                        message: format!(
+                            "Permission {}: {label}",
+                            if approved { "approved" } else { "rejected" }
+                        )
+                        .into(),
+                    });
+                }
+            }
+            SessionEvent::PermissionBlocked {
+                session_id,
+                title,
+                kind,
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    self.notice = Some(NoticeBanner {
+                        is_error: false,
+                        message: format!(
+                            "Plan mode blocked `{title}` ({kind}) — switch to Edit or Auto to allow edits."
+                        )
+                        .into(),
+                    });
                 }
             }
             SessionEvent::Error {
@@ -365,18 +419,37 @@ impl OrchestratorShell {
         let Some(session_id) = self.active_session_id else {
             return;
         };
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-            session.permission_mode = mode;
+        match self.host.set_permission_mode_sync(session_id, mode) {
+            Ok(()) => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    session.permission_mode = mode;
+                }
+                self.set_info_notice(
+                    format!(
+                        "Permission mode set to {} ({})",
+                        mode.label(),
+                        mode.description()
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => self.set_error_notice(err.to_string(), cx),
         }
-        let host = self.host.clone();
-        cx.background_spawn(async move {
-            let _ = host.set_permission_mode(session_id, mode).await;
-        })
-        .detach();
-        self.set_info_notice(
-            format!("Permission mode set to {} ({})", mode.label(), mode.description()),
-            cx,
-        );
+    }
+
+    fn resolve_permission(
+        &mut self,
+        session_id: AgentSessionId,
+        request_id: Uuid,
+        option_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self
+            .host
+            .resolve_permission_sync(session_id, request_id, option_id)
+        {
+            self.set_error_notice(err.to_string(), cx);
+        }
     }
 
     fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
@@ -560,6 +633,7 @@ impl OrchestratorShell {
                 DeleteSessionEvent::Deleted(deleted_id) => {
                     this.sessions = this.host.sessions_snapshot();
                     this.messages.remove(deleted_id);
+                    this.pending_permissions.remove(deleted_id);
                     if this.active_session_id == Some(*deleted_id) {
                         this.active_session_id = this.sessions.first().map(|s| s.id);
                     }
@@ -1006,6 +1080,13 @@ impl OrchestratorShell {
                                     AgentStatus::Error => theme.status_error,
                                 };
 
+                                let needs_approval = session.status
+                                    == AgentStatus::AwaitingPermission
+                                    || self
+                                        .pending_permissions
+                                        .get(&session.id)
+                                        .is_some_and(|p| !p.is_empty());
+
                                 div()
                                     .id(SharedString::from(format!("agent-{}", session.id)))
                                     .flex()
@@ -1021,7 +1102,9 @@ impl OrchestratorShell {
                                         gpui::transparent_black()
                                     })
                                     .border_1()
-                                    .border_color(if is_selected {
+                                    .border_color(if needs_approval {
+                                        theme.status_attention
+                                    } else if is_selected {
                                         theme.border_default
                                     } else {
                                         gpui::transparent_black()
@@ -1116,17 +1199,31 @@ impl OrchestratorShell {
                                                     .text_color(theme.text_muted)
                                                     .child(session.branch.clone()),
                                             )
-                                            .when(session.is_dirty, |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme.status_attention)
-                                                        .child(format!(
-                                                            "• {} mod",
-                                                            session.changed_files
-                                                        )),
-                                                )
-                                            }),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .when(needs_approval, |el| {
+                                                        el.child(tag(
+                                                            "Approval",
+                                                            theme.bg_elevated,
+                                                            theme.status_attention,
+                                                            theme.status_attention,
+                                                        ))
+                                                    })
+                                                    .when(session.is_dirty, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(theme.status_attention)
+                                                                .child(format!(
+                                                                    "• {} mod",
+                                                                    session.changed_files
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
                                     )
                             }))
                     })),
@@ -1174,7 +1271,14 @@ impl OrchestratorShell {
             .cloned()
             .unwrap_or_default();
 
+        let pending_perms = self
+            .active_session_id
+            .and_then(|id| self.pending_permissions.get(&id))
+            .cloned()
+            .unwrap_or_default();
+
         let view_for_msgs = cx.entity();
+        let view_for_perms = cx.entity();
         let composer_for_send = self.composer.clone();
         let view_for_send = cx.entity();
         let view_for_cancel = cx.entity();
@@ -1182,7 +1286,12 @@ impl OrchestratorShell {
         let view_empty_new_agent = cx.entity();
         let is_running = active_session
             .as_ref()
-            .map(|s| s.status == AgentStatus::Running)
+            .map(|s| {
+                matches!(
+                    s.status,
+                    AgentStatus::Running | AgentStatus::AwaitingPermission
+                )
+            })
             .unwrap_or(false);
 
         div()
@@ -1358,6 +1467,23 @@ impl OrchestratorShell {
                     }))
                     .into_any_element()
             })
+            .when(!pending_perms.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .bg(theme.bg_panel)
+                        .border_t_1()
+                        .border_color(theme.status_attention)
+                        .children(pending_perms.into_iter().map(|perm| {
+                            self.render_permission_card(perm, view_for_perms.clone())
+                        })),
+                )
+            })
             .child(
                 // Prompt composer dock + Plan / Edit / Auto mode switcher
                 div()
@@ -1453,6 +1579,132 @@ impl OrchestratorShell {
                                     .child(active_mode.description()),
                             ),
                     ),
+            )
+    }
+
+    fn render_permission_card(
+        &self,
+        perm: PendingPermission,
+        view: Entity<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let session_id = perm.session_id;
+        let request_id = perm.request_id;
+        let options = perm.options;
+        let has_options = !options.is_empty();
+        let view_fallback = view.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded_md()
+            .bg(theme.bg_elevated)
+            .border_1()
+            .border_color(theme.status_attention)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tag(
+                                "Permission Required",
+                                theme.bg_panel,
+                                theme.status_attention,
+                                theme.status_attention,
+                            ))
+                            .child(tag(
+                                perm.kind.clone(),
+                                theme.bg_panel,
+                                theme.text_secondary,
+                                theme.border_default,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Edit mode"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_primary)
+                    .child(perm.title),
+            )
+            .when_some(perm.detail, |el, detail| {
+                el.child(
+                    div()
+                        .p(px(8.0))
+                        .rounded_sm()
+                        .bg(theme.bg_terminal)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_secondary)
+                        .child(detail),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .children(options.into_iter().enumerate().map(|(idx, choice)| {
+                        let view_btn = view.clone();
+                        let opt_id = choice.option_id.clone();
+                        let variant = if choice.is_allow {
+                            if idx == 0 {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            }
+                        } else {
+                            ButtonVariant::Danger
+                        };
+
+                        button(
+                            SharedString::from(format!("perm-opt-{request_id}-{idx}")),
+                            choice.label,
+                            variant,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_btn.update(cx, |this, cx| {
+                                    this.resolve_permission(
+                                        session_id,
+                                        request_id,
+                                        Some(opt_id.clone()),
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                    }))
+                    .when(!has_options, |el| {
+                        el.child(button(
+                            SharedString::from(format!("perm-cancel-{request_id}")),
+                            "Cancel",
+                            ButtonVariant::Danger,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_fallback.update(cx, |this, cx| {
+                                    this.resolve_permission(session_id, request_id, None, cx);
+                                });
+                            },
+                        ))
+                    }),
             )
     }
 

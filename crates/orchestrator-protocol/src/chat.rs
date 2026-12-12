@@ -32,6 +32,26 @@ pub struct ToolCallItem {
     pub detail: Option<String>,
 }
 
+/// An individual selectable option from an ACP `session/request_permission` prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionChoice {
+    pub option_id: String,
+    pub label: String,
+    pub is_allow: bool,
+}
+
+/// An interactive permission request awaiting user approval in `Edit` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPermission {
+    pub request_id: Uuid,
+    pub session_id: AgentSessionId,
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: String,
+    pub detail: Option<String>,
+    pub options: Vec<PermissionChoice>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatMessageRole {
@@ -159,6 +179,20 @@ pub enum SessionEvent {
         session_id: AgentSessionId,
         message_id: Uuid,
         stop_reason: String,
+    },
+    PermissionRequested {
+        request: PendingPermission,
+    },
+    PermissionResolved {
+        session_id: AgentSessionId,
+        request_id: Uuid,
+        approved: bool,
+        label: String,
+    },
+    PermissionBlocked {
+        session_id: AgentSessionId,
+        title: String,
+        kind: String,
     },
     Error {
         session_id: AgentSessionId,

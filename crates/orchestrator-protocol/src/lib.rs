@@ -1,7 +1,10 @@
 pub mod chat;
 pub mod config;
 
-pub use chat::{ChatMessage, ChatMessageRole, SessionEvent, ToolCallItem, ToolCallState};
+pub use chat::{
+    ChatMessage, ChatMessageRole, PendingPermission, PermissionChoice, SessionEvent, ToolCallItem,
+    ToolCallState,
+};
 pub use config::{
     AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
     WorktreeConfig,
@@ -225,4 +228,14 @@ pub trait HostClient: Send + Sync {
         prompt: String,
     ) -> Result<(), ProtocolError>;
     async fn cancel_turn(&self, session_id: AgentSessionId) -> Result<(), ProtocolError>;
+    async fn list_pending_permissions(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<PendingPermission>, ProtocolError>;
+    async fn resolve_permission(
+        &self,
+        session_id: AgentSessionId,
+        request_id: Uuid,
+        option_id: Option<String>,
+    ) -> Result<(), ProtocolError>;
 }

@@ -8,18 +8,23 @@ use async_trait::async_trait;
 use orchestrator_acp::{AcpEvent, AcpSessionHandle};
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, CreateSessionRequest,
-    HostClient, HostId, HostInfo, PermissionMode, ProjectId, ProjectSummary, ProtocolError,
-    SessionEvent,
+    HostClient, HostId, HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary,
+    ProtocolError, SessionEvent,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 struct ActiveAcpSession {
     handle: Arc<AcpSessionHandle>,
     active_message_id: Arc<Mutex<Option<Uuid>>>,
+}
+
+struct StoredPermission {
+    request: PendingPermission,
+    reply_tx: Option<oneshot::Sender<Option<String>>>,
 }
 
 /// Unified local host runtime embedded in both `orchestrator-app` and (in Phase 2)
@@ -33,6 +38,7 @@ pub struct LocalHost {
     projects: RwLock<Vec<ProjectSummary>>,
     sessions: Arc<RwLock<Vec<AgentSessionSummary>>>,
     messages: Arc<RwLock<HashMap<AgentSessionId, Vec<ChatMessage>>>>,
+    pending_permissions: Arc<Mutex<HashMap<Uuid, StoredPermission>>>,
     active_acp: Arc<Mutex<HashMap<AgentSessionId, ActiveAcpSession>>>,
     events_tx: broadcast::Sender<SessionEvent>,
 }
@@ -103,6 +109,7 @@ impl LocalHost {
             projects: RwLock::new(loaded_state.projects),
             sessions: Arc::new(RwLock::new(loaded_state.sessions)),
             messages: Arc::new(RwLock::new(initial_messages)),
+            pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             active_acp: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
         }
@@ -159,6 +166,139 @@ impl LocalHost {
             .ok()
             .and_then(|guard| guard.get(&session_id).cloned())
             .unwrap_or_default()
+    }
+
+    pub fn pending_permissions_snapshot(&self, session_id: AgentSessionId) -> Vec<PendingPermission> {
+        self.pending_permissions
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|p| p.request.session_id == session_id)
+                    .map(|p| p.request.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_permission_mode_sync(
+        &self,
+        session_id: AgentSessionId,
+        mode: PermissionMode,
+    ) -> Result<(), ProtocolError> {
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| ProtocolError::Internal("sessions lock poisoned".to_string()))?;
+
+        let session = sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        session.permission_mode = mode;
+        drop(sessions);
+
+        // Immediately propagate to any live ACP subprocess without restarting it.
+        if let Ok(guard) = self.active_acp.lock()
+            && let Some(active) = guard.get(&session_id)
+        {
+            active.handle.set_permission_mode(mode);
+        }
+
+        self.persist_state()?;
+        Ok(())
+    }
+
+    pub fn resolve_permission_sync(
+        &self,
+        session_id: AgentSessionId,
+        request_id: Uuid,
+        option_id: Option<String>,
+    ) -> Result<(), ProtocolError> {
+        let removed = {
+            let mut guard = self.pending_permissions.lock().map_err(|_| {
+                ProtocolError::Internal("pending_permissions lock poisoned".to_string())
+            })?;
+            guard.remove(&request_id)
+        };
+
+        let Some(mut stored) = removed else {
+            return Ok(());
+        };
+
+        let (approved, label) = match &option_id {
+            Some(chosen) => stored
+                .request
+                .options
+                .iter()
+                .find(|opt| &opt.option_id == chosen)
+                .map(|opt| (opt.is_allow, opt.label.clone()))
+                .unwrap_or((false, chosen.clone())),
+            None => (false, "Cancelled".to_string()),
+        };
+
+        if let Some(tx) = stored.reply_tx.take() {
+            let _ = tx.send(option_id);
+        }
+
+        let still_waiting = self
+            .pending_permissions
+            .lock()
+            .map(|guard| guard.values().any(|p| p.request.session_id == session_id))
+            .unwrap_or(false);
+
+        if !still_waiting {
+            Self::update_session_status(
+                &self.sessions,
+                &self.events_tx,
+                session_id,
+                AgentStatus::Running,
+            );
+        }
+
+        let _ = self.events_tx.send(SessionEvent::PermissionResolved {
+            session_id,
+            request_id,
+            approved,
+            label,
+        });
+
+        Ok(())
+    }
+
+    fn clear_session_permissions(
+        pending_permissions: &Arc<Mutex<HashMap<Uuid, StoredPermission>>>,
+        events_tx: &broadcast::Sender<SessionEvent>,
+        session_id: AgentSessionId,
+    ) {
+        let removed: Vec<(Uuid, StoredPermission)> = if let Ok(mut guard) =
+            pending_permissions.lock()
+        {
+            let ids: Vec<Uuid> = guard
+                .iter()
+                .filter(|(_, p)| p.request.session_id == session_id)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| guard.remove(&id).map(|p| (id, p)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (request_id, mut stored) in removed {
+            if let Some(tx) = stored.reply_tx.take() {
+                let _ = tx.send(None);
+            }
+            let _ = events_tx.send(SessionEvent::PermissionResolved {
+                session_id,
+                request_id,
+                approved: false,
+                label: "Cancelled".to_string(),
+            });
+        }
     }
 
     /// Returns an `async_channel::Receiver` bridged from the host's Tokio broadcast
@@ -347,6 +487,7 @@ impl LocalHost {
         delete_branch: bool,
     ) -> Result<(), ProtocolError> {
         // Shut down any live ACP harness subprocess inside this worktree first.
+        Self::clear_session_permissions(&self.pending_permissions, &self.events_tx, session_id);
         if let Ok(mut guard) = self.active_acp.lock()
             && let Some(active) = guard.remove(&session_id)
         {
@@ -428,7 +569,10 @@ impl LocalHost {
             .find(|s| s.id == session_id)
             .ok_or(ProtocolError::SessionNotFound(session_id))?;
 
-        if session.status == AgentStatus::Running {
+        if matches!(
+            session.status,
+            AgentStatus::Running | AgentStatus::AwaitingPermission
+        ) {
             return Err(ProtocolError::Acp(
                 "A turn is already in progress for this agent.".to_string(),
             ));
@@ -479,6 +623,9 @@ impl LocalHost {
     }
 
     pub fn cancel_turn_sync(&self, session_id: AgentSessionId) -> Result<(), ProtocolError> {
+        // Cancel any pending interactive permission prompts first so the agent unblocks.
+        Self::clear_session_permissions(&self.pending_permissions, &self.events_tx, session_id);
+
         let handle = self
             .active_acp
             .lock()
@@ -511,8 +658,13 @@ impl LocalHost {
         let handle = {
             let _enter = self.rt().enter();
             Arc::new(
-                AcpSessionHandle::spawn(harness, session.worktree_path.clone(), acp_tx)
-                    .map_err(|err| ProtocolError::Acp(err.to_string()))?,
+                AcpSessionHandle::spawn(
+                    harness,
+                    session.worktree_path.clone(),
+                    session.permission_mode,
+                    acp_tx,
+                )
+                .map_err(|err| ProtocolError::Acp(err.to_string()))?,
             )
         };
 
@@ -530,6 +682,7 @@ impl LocalHost {
         let worktree_path = session.worktree_path.clone();
         let sessions_ref = self.sessions.clone();
         let messages_ref = self.messages.clone();
+        let pending_perms_ref = self.pending_permissions.clone();
         let active_acp_ref = self.active_acp.clone();
         let events_tx = self.events_tx.clone();
         let msg_slot = active_message_id.clone();
@@ -608,7 +761,54 @@ impl LocalHost {
                             tool_call: tc,
                         });
                     }
+                    AcpEvent::PermissionRequested(perm_req) => {
+                        let pending = PendingPermission {
+                            request_id: perm_req.request_id,
+                            session_id,
+                            tool_call_id: perm_req.tool_call_id,
+                            title: perm_req.title,
+                            kind: perm_req.kind,
+                            detail: perm_req.detail,
+                            options: perm_req.options,
+                        };
+                        if let Ok(mut guard) = pending_perms_ref.lock() {
+                            guard.insert(
+                                pending.request_id,
+                                StoredPermission {
+                                    request: pending.clone(),
+                                    reply_tx: Some(perm_req.reply_tx),
+                                },
+                            );
+                        }
+                        Self::update_session_status(
+                            &sessions_ref,
+                            &events_tx,
+                            session_id,
+                            AgentStatus::AwaitingPermission,
+                        );
+                        let _ = events_tx.send(SessionEvent::PermissionRequested {
+                            request: pending,
+                        });
+                    }
+                    AcpEvent::PermissionBlocked { title, kind } => {
+                        let sys_msg = ChatMessage::system(format!(
+                            "Blocked in Plan mode: `{title}` ({kind}) — switch to Edit or Auto to allow changes."
+                        ));
+                        if let Ok(mut msgs) = messages_ref.write() {
+                            msgs.entry(session_id).or_default().push(sys_msg.clone());
+                        }
+                        let _ = events_tx.send(SessionEvent::MessageAdded {
+                            session_id,
+                            message: sys_msg,
+                        });
+                        let _ = events_tx.send(SessionEvent::PermissionBlocked {
+                            session_id,
+                            title,
+                            kind,
+                        });
+                    }
                     AcpEvent::TurnCompleted { stop_reason } => {
+                        Self::clear_session_permissions(&pending_perms_ref, &events_tx, session_id);
                         if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
                             if let Ok(mut msgs) = messages_ref.write()
                                 && let Some(list) = msgs.get_mut(&session_id)
@@ -673,6 +873,7 @@ impl LocalHost {
                         );
                     }
                     AcpEvent::Disconnected => {
+                        Self::clear_session_permissions(&pending_perms_ref, &events_tx, session_id);
                         if let Ok(mut guard) = active_acp_ref.lock() {
                             guard.remove(&session_id);
                         }
@@ -787,21 +988,7 @@ impl HostClient for LocalHost {
         session_id: AgentSessionId,
         mode: PermissionMode,
     ) -> Result<(), ProtocolError> {
-        let mut sessions = self
-            .sessions
-            .write()
-            .map_err(|_| ProtocolError::Internal("sessions lock poisoned".to_string()))?;
-
-        let session = sessions
-            .iter_mut()
-            .find(|s| s.id == session_id)
-            .ok_or(ProtocolError::SessionNotFound(session_id))?;
-
-        session.permission_mode = mode;
-        drop(sessions);
-
-        self.persist_state()?;
-        Ok(())
+        self.set_permission_mode_sync(session_id, mode)
     }
 
     async fn list_messages(
@@ -821,6 +1008,22 @@ impl HostClient for LocalHost {
 
     async fn cancel_turn(&self, session_id: AgentSessionId) -> Result<(), ProtocolError> {
         self.cancel_turn_sync(session_id)
+    }
+
+    async fn list_pending_permissions(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<PendingPermission>, ProtocolError> {
+        Ok(self.pending_permissions_snapshot(session_id))
+    }
+
+    async fn resolve_permission(
+        &self,
+        session_id: AgentSessionId,
+        request_id: Uuid,
+        option_id: Option<String>,
+    ) -> Result<(), ProtocolError> {
+        self.resolve_permission_sync(session_id, request_id, option_id)
     }
 }
 

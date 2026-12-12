@@ -2,18 +2,23 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionMode,
+    SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason, TextContent, ToolCall,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo};
 use async_process::{Child, Command, Stdio};
 use futures::AsyncBufReadExt;
-use orchestrator_protocol::{HarnessConfig, ToolCallItem, ToolCallState};
+use orchestrator_protocol::{
+    HarnessConfig, PermissionChoice, PermissionMode, ToolCallItem, ToolCallState,
+};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -33,8 +38,31 @@ pub enum AcpError {
     Protocol(String),
 }
 
+/// Interactive permission prompt forwarded to the host/UI when in `Edit` mode.
+pub struct AcpPermissionRequest {
+    pub request_id: Uuid,
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: String,
+    pub detail: Option<String>,
+    pub options: Vec<PermissionChoice>,
+    pub reply_tx: oneshot::Sender<Option<String>>,
+}
+
+impl std::fmt::Debug for AcpPermissionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpPermissionRequest")
+            .field("request_id", &self.request_id)
+            .field("tool_call_id", &self.tool_call_id)
+            .field("title", &self.title)
+            .field("kind", &self.kind)
+            .field("options", &self.options)
+            .finish()
+    }
+}
+
 /// Streaming events emitted by an active ACP harness session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AcpEvent {
     Initialized {
         acp_session_id: String,
@@ -43,6 +71,11 @@ pub enum AcpEvent {
     TextDelta(String),
     ThoughtDelta(String),
     ToolCallUpserted(ToolCallItem),
+    PermissionRequested(AcpPermissionRequest),
+    PermissionBlocked {
+        title: String,
+        kind: String,
+    },
     TurnCompleted {
         stop_reason: String,
     },
@@ -53,6 +86,7 @@ pub enum AcpEvent {
 #[derive(Debug)]
 enum AcpCommand {
     Prompt { text: String },
+    SetMode(PermissionMode),
     Cancel,
     Shutdown,
 }
@@ -60,6 +94,7 @@ enum AcpCommand {
 /// Handle to a running ACP agent harness connection scoped to one agent worktree.
 pub struct AcpSessionHandle {
     cmd_tx: mpsc::UnboundedSender<AcpCommand>,
+    permission_mode: Arc<RwLock<PermissionMode>>,
 }
 
 impl AcpSessionHandle {
@@ -68,6 +103,7 @@ impl AcpSessionHandle {
     pub fn spawn(
         harness: &HarnessConfig,
         worktree_path: PathBuf,
+        initial_mode: PermissionMode,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> Result<Self, AcpError> {
         let resolved = resolve_harness_command(&harness.command)
@@ -123,6 +159,7 @@ impl AcpSessionHandle {
         Ok(Self::connect_transport(
             transport,
             worktree_path,
+            initial_mode,
             event_tx,
             Some(child),
             stderr_tail,
@@ -134,6 +171,7 @@ impl AcpSessionHandle {
     pub fn connect_with_transport<T>(
         transport: T,
         worktree_path: PathBuf,
+        initial_mode: PermissionMode,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> Self
     where
@@ -142,6 +180,7 @@ impl AcpSessionHandle {
         Self::connect_transport(
             transport,
             worktree_path,
+            initial_mode,
             event_tx,
             None,
             Arc::new(Mutex::new(Vec::new())),
@@ -151,6 +190,7 @@ impl AcpSessionHandle {
     fn connect_transport<T>(
         transport: T,
         worktree_path: PathBuf,
+        initial_mode: PermissionMode,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
         child: Option<Child>,
         stderr_tail: Arc<Mutex<Vec<String>>>,
@@ -159,50 +199,109 @@ impl AcpSessionHandle {
         T: ConnectTo<Client> + Send + 'static,
     {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AcpCommand>();
+        let permission_mode = Arc::new(RwLock::new(initial_mode));
+        let mode_for_perm = permission_mode.clone();
+        let mode_for_init = permission_mode.clone();
+
+        // Cache tool metadata seen in `session/update` so permission requests that
+        // only reference `toolCallId` still display full title/kind/detail.
+        let tool_cache: Arc<Mutex<HashMap<String, ToolCallItem>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let cache_for_notif = tool_cache.clone();
+        let cache_for_perm = tool_cache;
 
         tokio::spawn(async move {
-            // Keep child process handle alive for the lifetime of this task (`kill_on_drop(true)`).
             let _child_guard = child;
 
             let notif_tx = event_tx.clone();
+            let perm_tx = event_tx.clone();
             let conn_tx = event_tx.clone();
+
             let result = Client
                 .v1()
                 .name("orchestrator")
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        handle_session_update(notification.update, &notif_tx);
+                        handle_session_update(notification.update, &cache_for_notif, &notif_tx);
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .on_receive_request(
                     async move |request: RequestPermissionRequest, responder, _connection| {
-                        // Step 1.5 replaces this with interactive Plan / Edit / Auto routing.
-                        let option_id = [
-                            PermissionOptionKind::AllowOnce,
-                            PermissionOptionKind::AllowAlways,
-                        ]
-                        .iter()
-                        .find_map(|kind| {
-                            request
-                                .options
-                                .iter()
-                                .find(|opt| opt.kind == *kind)
-                                .map(|opt| opt.option_id.clone())
-                        });
+                        let mode = mode_for_perm
+                            .read()
+                            .map(|g| *g)
+                            .unwrap_or(PermissionMode::Edit);
 
-                        let response = match option_id {
-                            Some(id) => RequestPermissionResponse::new(
-                                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                                    id,
-                                )),
-                            ),
-                            None => RequestPermissionResponse::new(
-                                RequestPermissionOutcome::Cancelled,
-                            ),
-                        };
-                        responder.respond(response)
+                        let (title, kind, detail) =
+                            resolve_permission_metadata(&request.tool_call, &cache_for_perm);
+
+                        match mode {
+                            PermissionMode::Auto => {
+                                let outcome = select_allow_outcome(&request.options);
+                                responder.respond(RequestPermissionResponse::new(outcome))
+                            }
+                            PermissionMode::Plan => {
+                                if is_read_only_kind(&kind) {
+                                    let outcome = select_allow_outcome(&request.options);
+                                    responder.respond(RequestPermissionResponse::new(outcome))
+                                } else {
+                                    let _ = perm_tx.send(AcpEvent::PermissionBlocked {
+                                        title,
+                                        kind,
+                                    });
+                                    let outcome = select_reject_outcome(&request.options);
+                                    responder.respond(RequestPermissionResponse::new(outcome))
+                                }
+                            }
+                            PermissionMode::Edit => {
+                                let choices: Vec<PermissionChoice> = request
+                                    .options
+                                    .iter()
+                                    .map(|opt| PermissionChoice {
+                                        option_id: opt.option_id.to_string(),
+                                        label: opt.name.clone(),
+                                        is_allow: matches!(
+                                            opt.kind,
+                                            PermissionOptionKind::AllowOnce
+                                                | PermissionOptionKind::AllowAlways
+                                        ),
+                                    })
+                                    .collect();
+
+                                let (reply_tx, reply_rx) = oneshot::channel::<Option<String>>();
+                                let perm_req = AcpPermissionRequest {
+                                    request_id: Uuid::new_v4(),
+                                    tool_call_id: request.tool_call.tool_call_id.to_string(),
+                                    title,
+                                    kind,
+                                    detail,
+                                    options: choices,
+                                    reply_tx,
+                                };
+
+                                if perm_tx.send(AcpEvent::PermissionRequested(perm_req)).is_err() {
+                                    return responder.respond(RequestPermissionResponse::new(
+                                        RequestPermissionOutcome::Cancelled,
+                                    ));
+                                }
+
+                                // Await user decision in a spawned task so the ACP connection
+                                // actor stays free to process updates and cancellations.
+                                tokio::spawn(async move {
+                                    let outcome = match reply_rx.await {
+                                        Ok(Some(option_id)) => RequestPermissionOutcome::Selected(
+                                            SelectedPermissionOutcome::new(option_id),
+                                        ),
+                                        _ => RequestPermissionOutcome::Cancelled,
+                                    };
+                                    let _ = responder
+                                        .respond(RequestPermissionResponse::new(outcome));
+                                });
+                                Ok(())
+                            }
+                        }
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -211,7 +310,6 @@ impl AcpSessionHandle {
                         Implementation::new("orchestrator", env!("CARGO_PKG_VERSION")),
                     );
                     let init_resp = connection.send_request(init_req).block_task().await?;
-
                     let agent_name = init_resp.agent_info.map(|info| info.name);
 
                     let new_session_resp = connection
@@ -219,6 +317,26 @@ impl AcpSessionHandle {
                         .block_task()
                         .await?;
                     let acp_session_id = new_session_resp.session_id;
+                    let available_modes: Vec<SessionMode> = new_session_resp
+                        .modes
+                        .map(|m| m.available_modes)
+                        .unwrap_or_default();
+
+                    // If the agent advertises standard ACP session modes, synchronize our
+                    // initial PermissionMode best-effort.
+                    let start_mode = mode_for_init
+                        .read()
+                        .map(|g| *g)
+                        .unwrap_or(PermissionMode::Edit);
+                    if let Some(matched_mode_id) = match_acp_mode(&available_modes, start_mode) {
+                        let _ = connection
+                            .send_request(SetSessionModeRequest::new(
+                                acp_session_id.clone(),
+                                matched_mode_id,
+                            ))
+                            .block_task()
+                            .await;
+                    }
 
                     let _ = conn_tx.send(AcpEvent::Initialized {
                         acp_session_id: acp_session_id.to_string(),
@@ -227,6 +345,18 @@ impl AcpSessionHandle {
 
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
+                            AcpCommand::SetMode(mode) => {
+                                if let Some(matched_mode_id) = match_acp_mode(&available_modes, mode)
+                                {
+                                    let _ = connection
+                                        .send_request(SetSessionModeRequest::new(
+                                            acp_session_id.clone(),
+                                            matched_mode_id,
+                                        ))
+                                        .block_task()
+                                        .await;
+                                }
+                            }
                             AcpCommand::Prompt { text } => {
                                 let (done_tx, mut done_rx) = oneshot::channel();
                                 let req = PromptRequest::new(
@@ -268,6 +398,16 @@ impl AcpSessionHandle {
                                                     let _ = connection.send_notification(
                                                         CancelNotification::new(acp_session_id.clone()),
                                                     );
+                                                }
+                                                Some(AcpCommand::SetMode(mode)) => {
+                                                    if let Some(matched_mode_id) = match_acp_mode(&available_modes, mode) {
+                                                        let _ = connection
+                                                            .prepare_request(SetSessionModeRequest::new(
+                                                                acp_session_id.clone(),
+                                                                matched_mode_id,
+                                                            ))
+                                                            .on_receiving_result(async move |_| Ok(()));
+                                                    }
                                                 }
                                                 Some(AcpCommand::Shutdown) | None => {
                                                     let _ = connection.send_notification(
@@ -314,7 +454,17 @@ impl AcpSessionHandle {
             let _ = event_tx.send(AcpEvent::Disconnected);
         });
 
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            permission_mode,
+        }
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) {
+        if let Ok(mut guard) = self.permission_mode.write() {
+            *guard = mode;
+        }
+        let _ = self.cmd_tx.send(AcpCommand::SetMode(mode));
     }
 
     pub fn send_prompt(&self, text: String) -> Result<(), AcpError> {
@@ -340,7 +490,140 @@ impl Drop for AcpSessionHandle {
     }
 }
 
-fn handle_session_update(update: SessionUpdate, tx: &mpsc::UnboundedSender<AcpEvent>) {
+fn is_read_only_kind(kind: &str) -> bool {
+    matches!(kind, "read" | "search" | "think")
+}
+
+fn select_allow_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
+    let found = [
+        PermissionOptionKind::AllowOnce,
+        PermissionOptionKind::AllowAlways,
+    ]
+    .iter()
+    .find_map(|kind| {
+        options
+            .iter()
+            .find(|opt| opt.kind == *kind)
+            .map(|opt| opt.option_id.clone())
+    });
+
+    match found {
+        Some(id) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
+        None => RequestPermissionOutcome::Cancelled,
+    }
+}
+
+fn select_reject_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
+    let found = [
+        PermissionOptionKind::RejectOnce,
+        PermissionOptionKind::RejectAlways,
+    ]
+    .iter()
+    .find_map(|kind| {
+        options
+            .iter()
+            .find(|opt| opt.kind == *kind)
+            .map(|opt| opt.option_id.clone())
+    });
+
+    match found {
+        Some(id) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
+        None => RequestPermissionOutcome::Cancelled,
+    }
+}
+
+/// Best-effort mapping from Orchestrator's 3-mode model onto standard ACP advertised
+/// `SessionMode`s (if the harness advertises any). Never assumes a specific harness.
+fn match_acp_mode(
+    available_modes: &[SessionMode],
+    target: PermissionMode,
+) -> Option<agent_client_protocol::v1::schema::SessionModeId> {
+    if available_modes.is_empty() {
+        return None;
+    }
+
+    let match_any = |keywords: &[&str], exclude: &[&str]| {
+        available_modes.iter().find_map(|mode| {
+            let id = mode.id.to_string().to_ascii_lowercase();
+            let name = mode.name.to_ascii_lowercase();
+            let excluded = exclude
+                .iter()
+                .any(|ex| id.contains(ex) || name.contains(ex));
+            if excluded {
+                return None;
+            }
+            let matched = keywords
+                .iter()
+                .any(|kw| id.contains(kw) || name.contains(kw));
+            matched.then(|| mode.id.clone())
+        })
+    };
+
+    match target {
+        PermissionMode::Plan => match_any(&["plan", "read"], &[]),
+        PermissionMode::Edit => match_any(
+            &["ask", "default", "supervised", "edit", "code"],
+            &["auto", "bypass", "yolo", "accept-edit", "accept_edit"],
+        )
+        .or_else(|| match_any(&["edit", "code"], &["auto", "bypass", "yolo"])),
+        PermissionMode::Auto => match_any(&["auto", "bypass", "yolo", "full"], &[]),
+    }
+}
+
+fn resolve_permission_metadata(
+    upd: &ToolCallUpdate,
+    cache: &Arc<Mutex<HashMap<String, ToolCallItem>>>,
+) -> (String, String, Option<String>) {
+    let id = upd.tool_call_id.to_string();
+    let cached = cache.lock().ok().and_then(|g| g.get(&id).cloned());
+    let fields = &upd.fields;
+
+    let title = fields
+        .title
+        .clone()
+        .or_else(|| fields.name.clone())
+        .or_else(|| cached.as_ref().map(|c| c.title.clone()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Tool call `{id}`"));
+
+    let kind = fields
+        .kind
+        .map(map_tool_kind)
+        .or_else(|| cached.as_ref().map(|c| c.kind.clone()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tool".to_string());
+
+    let mut detail_parts = Vec::new();
+    if let Some(locs) = fields.locations.as_ref()
+        && !locs.is_empty()
+    {
+        let paths: Vec<String> = locs.iter().map(|l| l.path.display().to_string()).collect();
+        detail_parts.push(format!("Files: {}", paths.join(", ")));
+    }
+    if let Some(summary) = summarize_tool_content(
+        fields.content.as_deref().unwrap_or(&[]),
+        fields.raw_input.as_ref(),
+        fields.raw_output.as_ref(),
+    ) {
+        detail_parts.push(summary);
+    } else if let Some(cached_detail) = cached.and_then(|c| c.detail) {
+        detail_parts.push(cached_detail);
+    }
+
+    let detail = if detail_parts.is_empty() {
+        None
+    } else {
+        Some(detail_parts.join("\n"))
+    };
+
+    (title, kind, detail)
+}
+
+fn handle_session_update(
+    update: SessionUpdate,
+    cache: &Arc<Mutex<HashMap<String, ToolCallItem>>>,
+    tx: &mpsc::UnboundedSender<AcpEvent>,
+) {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => {
             let text = extract_content_block_text(&chunk.content);
@@ -355,10 +638,32 @@ fn handle_session_update(update: SessionUpdate, tx: &mpsc::UnboundedSender<AcpEv
             }
         }
         SessionUpdate::ToolCall(tc) => {
-            let _ = tx.send(AcpEvent::ToolCallUpserted(map_tool_call(tc)));
+            let item = map_tool_call(tc);
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(item.id.clone(), item.clone());
+            }
+            let _ = tx.send(AcpEvent::ToolCallUpserted(item));
         }
         SessionUpdate::ToolCallUpdate(upd) => {
-            let _ = tx.send(AcpEvent::ToolCallUpserted(map_tool_call_update(upd)));
+            let item = map_tool_call_update(upd);
+            if let Ok(mut guard) = cache.lock() {
+                guard
+                    .entry(item.id.clone())
+                    .and_modify(|existing| {
+                        if !item.title.is_empty() {
+                            existing.title = item.title.clone();
+                        }
+                        if !item.kind.is_empty() {
+                            existing.kind = item.kind.clone();
+                        }
+                        existing.status = item.status;
+                        if item.detail.is_some() {
+                            existing.detail = item.detail.clone();
+                        }
+                    })
+                    .or_insert_with(|| item.clone());
+            }
+            let _ = tx.send(AcpEvent::ToolCallUpserted(item));
         }
         _ => {}
     }
@@ -445,7 +750,6 @@ fn summarize_tool_content(
         None
     } else {
         let joined = parts.join("\n");
-        // Keep tool call preview cards snappy in UI.
         if joined.len() > 2000 {
             Some(format!("{}…", &joined[..2000]))
         } else {
@@ -482,10 +786,7 @@ fn map_tool_call_update(upd: ToolCallUpdate) -> ToolCallItem {
     );
     ToolCallItem {
         id: upd.tool_call_id.to_string(),
-        title: fields
-            .title
-            .or(fields.name)
-            .unwrap_or_default(),
+        title: fields.title.or(fields.name).unwrap_or_default(),
         kind: fields.kind.map(map_tool_kind).unwrap_or_default(),
         status: fields
             .status
@@ -559,16 +860,22 @@ mod tests {
     use agent_client_protocol::Channel;
     use agent_client_protocol::v1::schema::{
         AgentCapabilities, ContentChunk, InitializeResponse, NewSessionResponse, PromptResponse,
-        SessionId, ToolCallUpdateFields,
+        SessionId, SessionModeId, SessionModeState, SetSessionModeResponse, ToolCallUpdateFields,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    fn sample_permission_options() -> Vec<PermissionOption> {
+        vec![
+            PermissionOption::new("allow-once", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject-once", "Reject", PermissionOptionKind::RejectOnce),
+        ]
+    }
 
     #[tokio::test]
     async fn acp_client_streams_thoughts_tools_and_text_across_turns() {
         let (client_ch, agent_ch) = Channel::duplex();
 
-        // Spawn a real in-memory ACP v1 mock agent server.
         tokio::spawn(async move {
             let _ = Agent
                 .v1()
@@ -597,7 +904,6 @@ mod tests {
                             .map(extract_content_block_text)
                             .unwrap_or_default();
 
-                        // 1. Stream a thought chunk
                         let _ = cx.send_notification(SessionNotification::new(
                             req.session_id.clone(),
                             SessionUpdate::AgentThoughtChunk(ContentChunk::new(
@@ -605,7 +911,6 @@ mod tests {
                             )),
                         ));
 
-                        // 2. Stream a tool call start + completion update
                         let tc = ToolCall::new("tc-1", "Read Cargo.toml")
                             .kind(ToolKind::Read)
                             .status(ToolCallStatus::InProgress);
@@ -626,7 +931,6 @@ mod tests {
                             SessionUpdate::ToolCallUpdate(upd),
                         ));
 
-                        // 3. Stream two assistant text chunks
                         let _ = cx.send_notification(SessionNotification::new(
                             req.session_id.clone(),
                             SessionUpdate::AgentMessageChunk(ContentChunk::new(
@@ -649,22 +953,25 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = AcpSessionHandle::connect_with_transport(client_ch, PathBuf::from("/tmp"), tx);
+        let handle = AcpSessionHandle::connect_with_transport(
+            client_ch,
+            PathBuf::from("/tmp"),
+            PermissionMode::Edit,
+            tx,
+        );
 
-        // Wait for Initialized
         let init_ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("timed out waiting for init")
             .expect("channel closed");
-        assert_eq!(
+        assert!(matches!(
             init_ev,
             AcpEvent::Initialized {
-                acp_session_id: "sess-1".to_string(),
-                agent_name: Some("mock-agent".to_string()),
-            }
-        );
+                ref acp_session_id,
+                agent_name: Some(ref name),
+            } if acp_session_id == "sess-1" && name == "mock-agent"
+        ));
 
-        // Send prompt 1
         handle.send_prompt("hello acp".to_string()).unwrap();
 
         let mut text = String::new();
@@ -760,7 +1067,12 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = AcpSessionHandle::connect_with_transport(client_ch, PathBuf::from("/tmp"), tx);
+        let handle = AcpSessionHandle::connect_with_transport(
+            client_ch,
+            PathBuf::from("/tmp"),
+            PermissionMode::Auto,
+            tx,
+        );
 
         let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -776,12 +1088,210 @@ mod tests {
             .expect("timed out waiting for cancelled completion")
             .expect("channel closed");
         assert!(cancelled.load(Ordering::SeqCst));
-        assert_eq!(
+        assert!(matches!(
             ev,
-            AcpEvent::TurnCompleted {
-                stop_reason: "cancelled".to_string()
-            }
+            AcpEvent::TurnCompleted { ref stop_reason } if stop_reason == "cancelled"
+        ));
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn permission_modes_enforce_plan_edit_and_auto_policies() {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let seen_set_modes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let modes_log = seen_set_modes.clone();
+
+        tokio::spawn(async move {
+            let _ = Agent
+                .v1()
+                .name("perm-mock-agent")
+                .on_receive_request(
+                    async move |req: InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            InitializeResponse::new(req.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, _cx| {
+                        let modes = SessionModeState::new(
+                            SessionModeId::new("default"),
+                            vec![
+                                SessionMode::new("plan", "Plan"),
+                                SessionMode::new("default", "Ask"),
+                                SessionMode::new("auto", "Auto"),
+                            ],
+                        );
+                        responder.respond(
+                            NewSessionResponse::new(SessionId::new("sess-perm")).modes(modes),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionModeRequest, responder, _cx| {
+                        modes_log.lock().unwrap().push(req.mode_id.to_string());
+                        responder.respond(SetSessionModeResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest, responder, cx| {
+                        let prompt = req
+                            .prompt
+                            .first()
+                            .map(extract_content_block_text)
+                            .unwrap_or_default();
+
+                        // Announce tool call first, then send permission request referencing its ID.
+                        let kind = if prompt == "read" {
+                            ToolKind::Read
+                        } else {
+                            ToolKind::Edit
+                        };
+                        let tc = ToolCall::new("tc-perm", format!("Action: {prompt}"))
+                            .kind(kind)
+                            .status(ToolCallStatus::Pending);
+                        let _ = cx.send_notification(SessionNotification::new(
+                            req.session_id.clone(),
+                            SessionUpdate::ToolCall(tc),
+                        ));
+
+                        let perm_req = RequestPermissionRequest::new(
+                            req.session_id.clone(),
+                            ToolCallUpdate::new("tc-perm", ToolCallUpdateFields::new()),
+                            sample_permission_options(),
+                        );
+
+                        let session_id = req.session_id.clone();
+                        let cx_clone = cx.clone();
+                        tokio::spawn(async move {
+                            let resp = cx_clone
+                                .send_request(perm_req)
+                                .block_task()
+                                .await
+                                .expect("permission request failed");
+                            let verdict = match resp.outcome {
+                                RequestPermissionOutcome::Selected(sel) => {
+                                    sel.option_id.to_string()
+                                }
+                                _ => "cancelled".to_string(),
+                            };
+                            let _ = cx_clone.send_notification(SessionNotification::new(
+                                session_id,
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new(verdict)),
+                                )),
+                            ));
+                            let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                        });
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = AcpSessionHandle::connect_with_transport(
+            client_ch,
+            PathBuf::from("/tmp"),
+            PermissionMode::Plan,
+            tx,
         );
+
+        // Wait for Initialized
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Plan mode blocks Edit tool call automatically.
+        handle.send_prompt("edit-file".to_string()).unwrap();
+        let mut saw_blocked = false;
+        let mut verdict = String::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AcpEvent::PermissionBlocked { title, kind } => {
+                    assert_eq!(title, "Action: edit-file");
+                    assert_eq!(kind, "edit");
+                    saw_blocked = true;
+                }
+                AcpEvent::TextDelta(t) => verdict.push_str(&t),
+                AcpEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_blocked);
+        assert_eq!(verdict, "reject-once");
+
+        // 2. Plan mode still allows purely Read-only tool calls.
+        handle.send_prompt("read".to_string()).unwrap();
+        verdict.clear();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AcpEvent::TextDelta(t) => verdict.push_str(&t),
+                AcpEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(verdict, "allow-once");
+
+        // 3. Switch live to Edit mode: should pause and emit PermissionRequested.
+        handle.set_permission_mode(PermissionMode::Edit);
+        handle.send_prompt("edit-supervised".to_string()).unwrap();
+        verdict.clear();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AcpEvent::PermissionRequested(req) => {
+                    assert_eq!(req.title, "Action: edit-supervised");
+                    assert_eq!(req.kind, "edit");
+                    assert_eq!(req.options.len(), 2);
+                    // User clicks Allow!
+                    let _ = req.reply_tx.send(Some("allow-once".to_string()));
+                }
+                AcpEvent::TextDelta(t) => verdict.push_str(&t),
+                AcpEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(verdict, "allow-once");
+
+        // 4. Switch live to Auto mode: should auto-approve without prompting.
+        handle.set_permission_mode(PermissionMode::Auto);
+        handle.send_prompt("edit-auto".to_string()).unwrap();
+        verdict.clear();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AcpEvent::PermissionRequested(_) => {
+                    panic!("Auto mode must not prompt the user");
+                }
+                AcpEvent::TextDelta(t) => verdict.push_str(&t),
+                AcpEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(verdict, "allow-once");
+
+        // Confirm standard ACP SetSessionMode was synchronized for Plan -> Edit -> Auto.
+        let modes = seen_set_modes.lock().unwrap().clone();
+        assert_eq!(modes, vec!["plan", "default", "auto"]);
 
         handle.shutdown();
     }
