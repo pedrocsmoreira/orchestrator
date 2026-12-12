@@ -3479,7 +3479,9 @@ name = "orchestrator-git"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "orchestrator-protocol",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

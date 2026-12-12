@@ -21,8 +21,8 @@ use gpui::{
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
-    HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary, SessionEvent,
-    ToolCallState,
+    DiffBundle, DiffLineKind, FileChangeStatus, HostInfo, PendingPermission, PermissionMode,
+    ProjectId, ProjectSummary, SessionEvent, ToolCallState, TurnCheckpoint,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -96,11 +96,16 @@ pub struct OrchestratorShell {
     active_session_id: Option<AgentSessionId>,
     messages: HashMap<AgentSessionId, Vec<ChatMessage>>,
     pending_permissions: HashMap<AgentSessionId, Vec<PendingPermission>>,
+    turns: HashMap<AgentSessionId, Vec<TurnCheckpoint>>,
+    selected_turn: HashMap<AgentSessionId, usize>,
+    active_diff: DiffBundle,
+    selected_diff_file: Option<String>,
     expanded_thoughts: HashSet<Uuid>,
     expanded_tools: HashSet<String>,
 
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
+    commit_input: Entity<TextInput>,
     active_modal: Option<ActiveModal>,
     theme: Theme,
 
@@ -134,13 +139,24 @@ impl OrchestratorShell {
 
         let mut messages = HashMap::new();
         let mut pending_permissions = HashMap::new();
+        let mut turns = HashMap::new();
+        let mut selected_turn = HashMap::new();
         for session in &sessions {
             messages.insert(session.id, host.messages_snapshot(session.id));
             let perms = host.pending_permissions_snapshot(session.id);
             if !perms.is_empty() {
                 pending_permissions.insert(session.id, perms);
             }
+            let session_turns = host.turns_snapshot(session.id);
+            if let Some(last) = session_turns.last() {
+                selected_turn.insert(session.id, last.turn_number);
+            }
+            turns.insert(session.id, session_turns);
         }
+
+        let initial_diff = active_session_id
+            .and_then(|sid| host.get_branch_diff_sync(sid).ok())
+            .unwrap_or_default();
 
         let composer = cx.new(|cx| {
             TextInput::new(
@@ -150,9 +166,18 @@ impl OrchestratorShell {
             )
         });
 
+        let commit_input = cx.new(|cx| TextInput::new("Commit message…", theme, cx));
+
         cx.subscribe(&composer, |this, _input, event: &TextInputEvent, cx| {
             if let TextInputEvent::Submit(text) = event {
                 this.submit_prompt(text.clone(), cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&commit_input, |this, _input, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submit(msg) = event {
+                this.commit_active_worktree(msg.clone(), cx);
             }
         })
         .detach();
@@ -193,17 +218,22 @@ impl OrchestratorShell {
             active_session_id,
             messages,
             pending_permissions,
+            turns,
+            selected_turn,
+            active_diff: initial_diff,
+            selected_diff_file: None,
             expanded_thoughts: HashSet::new(),
             expanded_tools: HashSet::new(),
             focus_handle: cx.focus_handle(),
             composer,
+            commit_input,
             active_modal: None,
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             diff_open: true,
             diff_width: DIFF_DEFAULT_WIDTH,
-            diff_tab: DiffTab::Turn,
+            diff_tab: DiffTab::Branch,
             terminal_open: true,
             terminal_height: TERMINAL_DEFAULT_HEIGHT,
             terminal_tabs: vec![format!("{shell_name} (1)")],
@@ -299,6 +329,25 @@ impl OrchestratorShell {
                 self.pending_permissions.remove(&session_id);
                 if self.active_session_id == Some(session_id) {
                     self.notice = None;
+                }
+            }
+            SessionEvent::TurnCheckpointRecorded {
+                session_id,
+                checkpoint,
+            } => {
+                let turn_num = checkpoint.turn_number;
+                let list = self.turns.entry(session_id).or_default();
+                if !list.iter().any(|t| t.turn_number == turn_num) {
+                    list.push(checkpoint);
+                }
+                self.selected_turn.insert(session_id, turn_num);
+                if self.active_session_id == Some(session_id) {
+                    self.reload_active_diff();
+                }
+            }
+            SessionEvent::DiffUpdated { session_id } => {
+                if self.active_session_id == Some(session_id) {
+                    self.reload_active_diff();
                 }
             }
             SessionEvent::PermissionRequested { request } => {
@@ -411,8 +460,97 @@ impl OrchestratorShell {
 
     fn select_session(&mut self, session_id: AgentSessionId, cx: &mut Context<Self>) {
         self.active_session_id = Some(session_id);
+        self.selected_diff_file = None;
         self.notice = None;
+        self.reload_active_diff();
         cx.notify();
+    }
+
+    fn reload_active_diff(&mut self) {
+        let Some(session_id) = self.active_session_id else {
+            self.active_diff = DiffBundle::default();
+            self.selected_diff_file = None;
+            return;
+        };
+
+        let result = match self.diff_tab {
+            DiffTab::Branch => self.host.get_branch_diff_sync(session_id),
+            DiffTab::Turn => {
+                let turn_num = self.selected_turn.get(&session_id).copied().or_else(|| {
+                    self.turns
+                        .get(&session_id)
+                        .and_then(|list| list.last())
+                        .map(|t| t.turn_number)
+                });
+                match turn_num {
+                    Some(n) => self.host.get_turn_diff_sync(session_id, n),
+                    None => Ok(DiffBundle::default()),
+                }
+            }
+        };
+
+        self.active_diff = result.unwrap_or_default();
+        if let Some(selected) = &self.selected_diff_file
+            && !self.active_diff.files.iter().any(|f| &f.path == selected)
+        {
+            self.selected_diff_file = None;
+        }
+    }
+
+    fn set_diff_tab(&mut self, tab: DiffTab, cx: &mut Context<Self>) {
+        self.diff_tab = tab;
+        self.selected_diff_file = None;
+        self.reload_active_diff();
+        cx.notify();
+    }
+
+    fn select_turn_number(&mut self, turn_number: usize, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id {
+            self.selected_turn.insert(session_id, turn_number);
+            self.selected_diff_file = None;
+            self.reload_active_diff();
+            cx.notify();
+        }
+    }
+
+    fn revert_diff_file(&mut self, file_path: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id else {
+            return;
+        };
+        match self.host.revert_file_sync(session_id, file_path.clone()) {
+            Ok(()) => {
+                self.sessions = self.host.sessions_snapshot();
+                self.reload_active_diff();
+                self.set_info_notice(format!("Reverted `{file_path}`."), cx);
+            }
+            Err(err) => self.set_error_notice(err.to_string(), cx),
+        }
+    }
+
+    fn commit_active_worktree(&mut self, message: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id else {
+            self.set_error_notice("Select an agent worktree first.", cx);
+            return;
+        };
+        match self.host.commit_changes_sync(session_id, message) {
+            Ok(sha) => {
+                self.sessions = self.host.sessions_snapshot();
+                self.reload_active_diff();
+                self.set_info_notice(format!("Committed changes as `{sha}`."), cx);
+            }
+            Err(err) => self.set_error_notice(err.to_string(), cx),
+        }
+    }
+
+    fn push_active_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id else {
+            self.set_error_notice("Select an agent worktree first.", cx);
+            return;
+        };
+        match self.host.push_branch_sync(session_id) {
+            Ok(msg) => self.set_info_notice(msg, cx),
+            Err(err) => self.set_error_notice(err.to_string(), cx),
+        }
     }
 
     fn set_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
@@ -456,7 +594,8 @@ impl OrchestratorShell {
         match self.host.refresh_worktree_statuses_sync() {
             Ok(updated) => {
                 self.sessions = updated;
-                self.set_info_notice("Refreshed Git worktree statuses.", cx);
+                self.reload_active_diff();
+                self.set_info_notice("Refreshed Git worktree statuses and diffs.", cx);
             }
             Err(err) => {
                 self.set_error_notice(err.to_string(), cx);
@@ -593,7 +732,10 @@ impl OrchestratorShell {
                 this.sessions = this.host.sessions_snapshot();
                 this.messages
                     .insert(session.id, this.host.messages_snapshot(session.id));
+                this.turns.insert(session.id, Vec::new());
                 this.active_session_id = Some(session.id);
+                this.selected_diff_file = None;
+                this.reload_active_diff();
                 this.active_modal = None;
                 this.set_info_notice(
                     format!(
@@ -634,9 +776,13 @@ impl OrchestratorShell {
                     this.sessions = this.host.sessions_snapshot();
                     this.messages.remove(deleted_id);
                     this.pending_permissions.remove(deleted_id);
+                    this.turns.remove(deleted_id);
+                    this.selected_turn.remove(deleted_id);
                     if this.active_session_id == Some(*deleted_id) {
                         this.active_session_id = this.sessions.first().map(|s| s.id);
                     }
+                    this.selected_diff_file = None;
+                    this.reload_active_diff();
                     this.active_modal = None;
                     this.set_info_notice("Deleted agent worktree cleanly.", cx);
                 }
@@ -1977,7 +2123,28 @@ impl OrchestratorShell {
 
     fn render_diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let view = cx.entity();
+        let view_tab = cx.entity();
+        let view_refresh = cx.entity();
+        let view_all_files = cx.entity();
+        let view_commit = cx.entity();
+        let view_push = cx.entity();
+        let commit_input_for_btn = self.commit_input.clone();
+
+        let active_session = self.active_session().cloned();
+        let session_turns: Vec<TurnCheckpoint> = self
+            .active_session_id
+            .and_then(|sid| self.turns.get(&sid).cloned())
+            .unwrap_or_default();
+        let current_turn_num = self
+            .active_session_id
+            .and_then(|sid| self.selected_turn.get(&sid).copied())
+            .or_else(|| session_turns.last().map(|t| t.turn_number));
+        let active_turn_prompt = current_turn_num.and_then(|n| {
+            session_turns
+                .iter()
+                .find(|t| t.turn_number == n)
+                .map(|t| t.prompt_summary.clone())
+        });
 
         let diff_tabs = vec![
             TabOption {
@@ -1992,21 +2159,18 @@ impl OrchestratorShell {
             },
         ];
 
-        let summary_text = if let Some(session) = self.active_session() {
-            if session.is_dirty {
-                format!(
-                    "{} modified file(s) in `{}` — full line-by-line Turn/Branch Diff view arrives in Step 1.6.",
-                    session.changed_files, session.branch
-                )
-            } else {
-                format!(
-                    "Working tree `{}` is clean — full Turn/Branch Diff view arrives in Step 1.6.",
-                    session.branch
-                )
-            }
-        } else {
-            "Select an agent worktree to inspect diffs (Step 1.6).".to_string()
-        };
+        let diff = &self.active_diff;
+        let visible_files: Vec<_> = diff
+            .files
+            .iter()
+            .filter(|f| {
+                self.selected_diff_file
+                    .as_deref()
+                    .map(|sel| sel == f.path.as_str())
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
 
         div()
             .flex()
@@ -2016,47 +2180,590 @@ impl OrchestratorShell {
             .h_full()
             .bg(theme.bg_panel)
             .child(
+                // Diff panel header: Title + Turn/Branch tabs + Refresh
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .px(px(12.0))
                     .py(px(8.0))
                     .border_b_1()
                     .border_color(theme.border_subtle)
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("DIFF REVIEW"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("DIFF REVIEW"),
+                            )
+                            .when(!diff.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(11.0))
+                                        .child(
+                                            div()
+                                                .text_color(theme.diff_add_text)
+                                                .child(format!("+{}", diff.total_additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme.diff_del_text)
+                                                .child(format!("-{}", diff.total_deletions)),
+                                        ),
+                                )
+                            }),
                     )
-                    .child(tab_bar(diff_tabs, self.diff_tab, &theme, move |tab, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.diff_tab = tab;
-                            cx.notify();
-                        });
-                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(tab_bar(
+                                diff_tabs,
+                                self.diff_tab,
+                                &theme,
+                                move |tab, _, cx| {
+                                    view_tab.update(cx, |this, cx| {
+                                        this.set_diff_tab(tab, cx);
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "refresh-diff-btn",
+                                "↻",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_refresh.update(cx, |this, cx| {
+                                        this.reload_active_diff();
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    ),
             )
+            .when(self.diff_tab == DiffTab::Turn && !session_turns.is_empty(), |el| {
+                el.child(
+                    // Turn selector bar
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(theme.bg_sidebar)
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(session_turns.iter().map(|turn| {
+                                    let is_selected = Some(turn.turn_number) == current_turn_num;
+                                    let num = turn.turn_number;
+                                    let view_turn = cx.entity();
+                                    button(
+                                        SharedString::from(format!("diff-turn-pill-{num}")),
+                                        format!("Turn {num}"),
+                                        if is_selected {
+                                            ButtonVariant::Active
+                                        } else {
+                                            ButtonVariant::Ghost
+                                        },
+                                        ButtonSize::Sm,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_turn.update(cx, |this, cx| {
+                                                this.select_turn_number(num, cx);
+                                            });
+                                        },
+                                    )
+                                })),
+                        )
+                        .when_some(active_turn_prompt.clone(), |inner, prompt| {
+                            inner.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(format!("Prompt: {prompt}")),
+                            )
+                        }),
+                )
+            })
             .child(
+                // Scrollable Changed Files + Unified Line-by-Line Diff Body
                 div()
                     .id("diff-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(12.0))
-                    .child(
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .when(active_session.is_none(), |el| {
+                        el.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child("Select or create an agent worktree to review diffs."),
+                        )
+                    })
+                    .when(active_session.is_some() && diff.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child(if self.diff_tab == DiffTab::Turn {
+                                    if session_turns.is_empty() {
+                                        "No agent turns recorded yet. Send a prompt to capture a Turn Diff, or switch to Branch Diff."
+                                    } else {
+                                        "No file changes were made during this turn."
+                                    }
+                                } else {
+                                    "Working tree and branch have no changes compared to base branch."
+                                }),
+                        )
+                    })
+                    .when(!diff.is_empty(), |el| {
+                        el.child(
+                            // Changed files summary list
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .p(px(8.0))
+                                .rounded_md()
+                                .bg(theme.bg_sidebar)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .pb(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "{} FILE(S) CHANGED",
+                                                    diff.files.len()
+                                                )),
+                                        )
+                                        .when(self.selected_diff_file.is_some(), |r| {
+                                            r.child(button(
+                                                "diff-show-all-files",
+                                                "Show All",
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                &theme,
+                                                move |_, cx| {
+                                                    view_all_files.update(cx, |this, cx| {
+                                                        this.selected_diff_file = None;
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ))
+                                        }),
+                                )
+                                .children(diff.files.iter().enumerate().map(|(idx, file)| {
+                                    let is_selected = self
+                                        .selected_diff_file
+                                        .as_deref()
+                                        .map(|p| p == file.path.as_str())
+                                        .unwrap_or(false);
+                                    let path_for_select = file.path.clone();
+                                    let path_for_revert = file.path.clone();
+                                    let view_select = cx.entity();
+                                    let view_revert = cx.entity();
+
+                                    let (badge_bg, badge_text, badge_border) = match file.status {
+                                        FileChangeStatus::Added => (
+                                            theme.diff_add_bg,
+                                            theme.diff_add_text,
+                                            theme.status_running,
+                                        ),
+                                        FileChangeStatus::Deleted => (
+                                            theme.diff_del_bg,
+                                            theme.diff_del_text,
+                                            theme.status_error,
+                                        ),
+                                        FileChangeStatus::Renamed => (
+                                            theme.bg_elevated,
+                                            theme.status_attention,
+                                            theme.status_attention,
+                                        ),
+                                        FileChangeStatus::Modified => (
+                                            theme.accent_soft,
+                                            theme.text_primary,
+                                            theme.accent,
+                                        ),
+                                    };
+
+                                    div()
+                                        .id(SharedString::from(format!("diff-file-row-{idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(if is_selected {
+                                            theme.bg_active
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(move |s| {
+                                            if is_selected { s } else { s.bg(theme.bg_hover) }
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            view_select.update(cx, |this, cx| {
+                                                if this.selected_diff_file.as_deref()
+                                                    == Some(path_for_select.as_str())
+                                                {
+                                                    this.selected_diff_file = None;
+                                                } else {
+                                                    this.selected_diff_file =
+                                                        Some(path_for_select.clone());
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(tag(
+                                                    file.status.short_label(),
+                                                    badge_bg,
+                                                    badge_text,
+                                                    badge_border,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_primary)
+                                                        .overflow_hidden()
+                                                        .child(file.path.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .text_size(px(11.0))
+                                                        .child(
+                                                            div()
+                                                                .text_color(theme.diff_add_text)
+                                                                .child(format!(
+                                                                    "+{}",
+                                                                    file.additions
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(theme.diff_del_text)
+                                                                .child(format!(
+                                                                    "-{}",
+                                                                    file.deletions
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "revert-file-{idx}"
+                                                        )))
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded_sm()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_muted)
+                                                        .border_1()
+                                                        .border_color(theme.border_subtle)
+                                                        .hover(|s| {
+                                                            s.bg(theme.diff_del_bg)
+                                                                .border_color(theme.status_error)
+                                                                .text_color(theme.diff_del_text)
+                                                        })
+                                                        .child("Revert")
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            view_revert.update(cx, |this, cx| {
+                                                                this.revert_diff_file(
+                                                                    path_for_revert.clone(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
+                    .children(visible_files.into_iter().map(|file| {
+                        let header_label = if let Some(old) = &file.old_path {
+                            format!("{old} → {}", file.path)
+                        } else {
+                            file.path.clone()
+                        };
+
                         div()
-                            .p(px(12.0))
+                            .flex()
+                            .flex_col()
                             .rounded_md()
-                            .bg(theme.bg_elevated)
+                            .overflow_hidden()
                             .border_1()
                             .border_color(theme.border_subtle)
-                            .text_size(px(12.0))
-                            .text_color(theme.text_secondary)
-                            .child(summary_text),
-                    ),
+                            .bg(theme.bg_terminal)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .bg(theme.bg_elevated)
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child(header_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.0))
+                                            .child(
+                                                div()
+                                                    .text_color(theme.diff_add_text)
+                                                    .child(format!("+{}", file.additions)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.diff_del_text)
+                                                    .child(format!("-{}", file.deletions)),
+                                            ),
+                                    ),
+                            )
+                            .when(file.is_binary, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Binary file changed (diff preview omitted)."),
+                                )
+                            })
+                            .children(file.hunks.into_iter().map(|hunk| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .bg(theme.bg_sidebar)
+                                            .border_y_1()
+                                            .border_color(theme.border_subtle)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.border_focus)
+                                            .child(hunk.header),
+                                    )
+                                    .children(hunk.lines.into_iter().map(|line| {
+                                        let (bg, text_color, prefix) = match line.kind {
+                                            DiffLineKind::Added => {
+                                                (theme.diff_add_bg, theme.diff_add_text, "+")
+                                            }
+                                            DiffLineKind::Removed => {
+                                                (theme.diff_del_bg, theme.diff_del_text, "-")
+                                            }
+                                            DiffLineKind::Context => (
+                                                gpui::transparent_black(),
+                                                theme.text_secondary,
+                                                " ",
+                                            ),
+                                        };
+                                        let old_str = line
+                                            .old_lineno
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_default();
+                                        let new_str = line
+                                            .new_lineno
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_default();
+
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .w_full()
+                                            .bg(bg)
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .text_size(px(11.0))
+                                            .line_height(px(16.0))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(30.0))
+                                                    .pr(px(4.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(old_str),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(30.0))
+                                                    .pr(px(4.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(new_str),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(12.0))
+                                                    .text_color(text_color)
+                                                    .child(prefix),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(text_color)
+                                                    .child(line.content),
+                                            )
+                                    }))
+                            }))
+                    })),
             )
+            .when_some(active_session, |el, session| {
+                // Git Actions Footer: Commit message + Commit + Push
+                el.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .p(px(10.0))
+                        .bg(theme.bg_sidebar)
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .text_color(if session.is_dirty {
+                                            theme.status_attention
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(if session.is_dirty {
+                                            format!(
+                                                "{} uncommitted change(s)",
+                                                session.changed_files
+                                            )
+                                        } else {
+                                            "Working tree clean".to_string()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(session.branch.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(self.commit_input.clone())
+                                .child(button(
+                                    "diff-commit-btn",
+                                    "Commit",
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Md,
+                                    &theme,
+                                    move |window, cx| {
+                                        let maybe_msg = commit_input_for_btn.update(
+                                            cx,
+                                            |input, cx| input.take_trimmed(window, cx),
+                                        );
+                                        if let Some(msg) = maybe_msg {
+                                            view_commit.update(cx, |this, cx| {
+                                                this.commit_active_worktree(msg, cx);
+                                            });
+                                        } else {
+                                            view_commit.update(cx, |this, cx| {
+                                                this.set_error_notice(
+                                                    "Enter a commit message first.",
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ))
+                                .child(button(
+                                    "diff-push-btn",
+                                    "Push",
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Md,
+                                    &theme,
+                                    move |_, cx| {
+                                        view_push.update(cx, |this, cx| {
+                                            this.push_active_branch(cx);
+                                        });
+                                    },
+                                )),
+                        ),
+                )
+            })
     }
 
     fn render_terminal_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {

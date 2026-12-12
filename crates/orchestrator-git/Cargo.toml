@@ -6,4 +6,6 @@ license.workspace = true
 
 [dependencies]
 dirs.workspace = true
+orchestrator-protocol.workspace = true
 thiserror.workspace = true
+uuid.workspace = true

@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use orchestrator_acp::{AcpEvent, AcpSessionHandle};
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, CreateSessionRequest,
-    HostClient, HostId, HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary,
-    ProtocolError, SessionEvent,
+    DiffBundle, HostClient, HostId, HostInfo, PendingPermission, PermissionMode, ProjectId,
+    ProjectSummary, ProtocolError, SessionEvent, TurnCheckpoint,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,9 +17,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
+struct InFlightTurn {
+    turn_number: usize,
+    prompt_summary: String,
+    pre_tree: String,
+}
+
 struct ActiveAcpSession {
     handle: Arc<AcpSessionHandle>,
     active_message_id: Arc<Mutex<Option<Uuid>>>,
+    active_turn: Arc<Mutex<Option<InFlightTurn>>>,
 }
 
 struct StoredPermission {
@@ -35,8 +42,9 @@ pub struct LocalHost {
     config_store: ConfigStore,
     state_store: StateStore,
     config: RwLock<AppConfig>,
-    projects: RwLock<Vec<ProjectSummary>>,
+    projects: Arc<RwLock<Vec<ProjectSummary>>>,
     sessions: Arc<RwLock<Vec<AgentSessionSummary>>>,
+    turns: Arc<RwLock<HashMap<AgentSessionId, Vec<TurnCheckpoint>>>>,
     messages: Arc<RwLock<HashMap<AgentSessionId, Vec<ChatMessage>>>>,
     pending_permissions: Arc<Mutex<HashMap<Uuid, StoredPermission>>>,
     active_acp: Arc<Mutex<HashMap<AgentSessionId, ActiveAcpSession>>>,
@@ -106,8 +114,9 @@ impl LocalHost {
             config_store,
             state_store,
             config: RwLock::new(loaded_config),
-            projects: RwLock::new(loaded_state.projects),
+            projects: Arc::new(RwLock::new(loaded_state.projects)),
             sessions: Arc::new(RwLock::new(loaded_state.sessions)),
+            turns: Arc::new(RwLock::new(loaded_state.turns)),
             messages: Arc::new(RwLock::new(initial_messages)),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             active_acp: Arc::new(Mutex::new(HashMap::new())),
@@ -166,6 +175,132 @@ impl LocalHost {
             .ok()
             .and_then(|guard| guard.get(&session_id).cloned())
             .unwrap_or_default()
+    }
+
+    pub fn turns_snapshot(&self, session_id: AgentSessionId) -> Vec<TurnCheckpoint> {
+        self.turns
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn get_turn_diff_sync(
+        &self,
+        session_id: AgentSessionId,
+        turn_number: usize,
+    ) -> Result<DiffBundle, ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        let checkpoint = self
+            .turns_snapshot(session_id)
+            .into_iter()
+            .find(|t| t.turn_number == turn_number);
+
+        let Some(cp) = checkpoint else {
+            return Ok(DiffBundle::default());
+        };
+
+        orchestrator_git::diff_trees(&session.worktree_path, &cp.pre_tree, &cp.post_tree)
+            .map_err(|err| ProtocolError::Git(err.to_string()))
+    }
+
+    pub fn get_branch_diff_sync(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<DiffBundle, ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        orchestrator_git::branch_diff(&session.worktree_path, &session.base_branch)
+            .map_err(|err| ProtocolError::Git(err.to_string()))
+    }
+
+    pub fn revert_file_sync(
+        &self,
+        session_id: AgentSessionId,
+        file_path: String,
+    ) -> Result<(), ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        orchestrator_git::revert_file(&session.worktree_path, &file_path)
+            .map_err(|err| ProtocolError::Git(err.to_string()))?;
+
+        Self::refresh_single_worktree_status(
+            &self.sessions,
+            &self.events_tx,
+            session_id,
+            &session.worktree_path,
+        );
+        let _ = self.events_tx.send(SessionEvent::DiffUpdated { session_id });
+        Ok(())
+    }
+
+    pub fn commit_changes_sync(
+        &self,
+        session_id: AgentSessionId,
+        message: String,
+    ) -> Result<String, ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        let sha = orchestrator_git::commit_all(&session.worktree_path, &message)
+            .map_err(|err| ProtocolError::Git(err.to_string()))?;
+
+        Self::refresh_single_worktree_status(
+            &self.sessions,
+            &self.events_tx,
+            session_id,
+            &session.worktree_path,
+        );
+        let _ = self.events_tx.send(SessionEvent::DiffUpdated { session_id });
+        Ok(sha)
+    }
+
+    pub fn push_branch_sync(&self, session_id: AgentSessionId) -> Result<String, ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        orchestrator_git::push_branch(&session.worktree_path, &session.branch)
+            .map_err(|err| ProtocolError::Git(err.to_string()))
+    }
+
+    fn refresh_single_worktree_status(
+        sessions: &Arc<RwLock<Vec<AgentSessionSummary>>>,
+        events_tx: &broadcast::Sender<SessionEvent>,
+        session_id: AgentSessionId,
+        worktree_path: &Path,
+    ) {
+        if let Ok(wt_status) = orchestrator_git::worktree_status(worktree_path) {
+            if let Ok(mut guard) = sessions.write()
+                && let Some(s) = guard.iter_mut().find(|s| s.id == session_id)
+            {
+                s.is_dirty = wt_status.is_dirty;
+                s.changed_files = wt_status.changed_files;
+            }
+            let _ = events_tx.send(SessionEvent::SessionUpdated {
+                session_id,
+                is_dirty: wt_status.is_dirty,
+                changed_files: wt_status.changed_files,
+            });
+        }
     }
 
     pub fn pending_permissions_snapshot(&self, session_id: AgentSessionId) -> Vec<PendingPermission> {
@@ -336,8 +471,17 @@ impl LocalHost {
     fn persist_state(&self) -> Result<(), ProtocolError> {
         let projects = self.projects_snapshot();
         let sessions = self.sessions_snapshot();
+        let turns = self
+            .turns
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         self.state_store
-            .save(&WorkspaceState { projects, sessions })
+            .save(&WorkspaceState {
+                projects,
+                sessions,
+                turns,
+            })
     }
 
     pub fn add_project_sync(
@@ -513,10 +657,17 @@ impl LocalHost {
                 branch_arg,
             )
             .map_err(|err| ProtocolError::Git(err.to_string()))?;
+            orchestrator_git::cleanup_session_checkpoints(
+                &project.root_path,
+                &session_id.to_string(),
+            );
         }
 
         if let Ok(mut msgs) = self.messages.write() {
             msgs.remove(&session_id);
+        }
+        if let Ok(mut turns) = self.turns.write() {
+            turns.remove(&session_id);
         }
 
         let mut sessions = self
@@ -589,7 +740,30 @@ impl LocalHost {
                 ProtocolError::InvalidConfig("no ACP harness configured".to_string())
             })?;
 
-        let (handle, active_msg_slot) = self.ensure_acp_session(&session, &harness)?;
+        let (handle, active_msg_slot, active_turn_slot) =
+            self.ensure_acp_session(&session, &harness)?;
+
+        let next_turn_number = self.turns_snapshot(session_id).len() + 1;
+        let pre_ref = format!(
+            "refs/orchestrator/checkpoints/{session_id}/turn-{next_turn_number}-pre"
+        );
+        if let Ok(pre_tree) =
+            orchestrator_git::capture_working_tree(&session.worktree_path, Some(&pre_ref))
+        {
+            let prompt_summary = if trimmed.chars().count() > 48 {
+                let short: String = trimmed.chars().take(48).collect();
+                format!("{short}…")
+            } else {
+                trimmed.clone()
+            };
+            if let Ok(mut slot) = active_turn_slot.lock() {
+                *slot = Some(InFlightTurn {
+                    turn_number: next_turn_number,
+                    prompt_summary,
+                    pre_tree,
+                });
+            }
+        }
 
         let user_msg = ChatMessage::user(trimmed.clone());
         let assistant_msg = ChatMessage::assistant_streaming();
@@ -644,14 +818,25 @@ impl LocalHost {
         &self,
         session: &AgentSessionSummary,
         harness: &orchestrator_protocol::HarnessConfig,
-    ) -> Result<(Arc<AcpSessionHandle>, Arc<Mutex<Option<Uuid>>>), ProtocolError> {
+    ) -> Result<
+        (
+            Arc<AcpSessionHandle>,
+            Arc<Mutex<Option<Uuid>>>,
+            Arc<Mutex<Option<InFlightTurn>>>,
+        ),
+        ProtocolError,
+    > {
         let mut guard = self
             .active_acp
             .lock()
             .map_err(|_| ProtocolError::Internal("active_acp lock poisoned".to_string()))?;
 
         if let Some(existing) = guard.get(&session.id) {
-            return Ok((existing.handle.clone(), existing.active_message_id.clone()));
+            return Ok((
+                existing.handle.clone(),
+                existing.active_message_id.clone(),
+                existing.active_turn.clone(),
+            ));
         }
 
         let (acp_tx, mut acp_rx) = mpsc::unbounded_channel::<AcpEvent>();
@@ -669,23 +854,29 @@ impl LocalHost {
         };
 
         let active_message_id = Arc::new(Mutex::new(None::<Uuid>));
+        let active_turn = Arc::new(Mutex::new(None::<InFlightTurn>));
         guard.insert(
             session.id,
             ActiveAcpSession {
                 handle: handle.clone(),
                 active_message_id: active_message_id.clone(),
+                active_turn: active_turn.clone(),
             },
         );
         drop(guard);
 
         let session_id = session.id;
         let worktree_path = session.worktree_path.clone();
+        let projects_ref = self.projects.clone();
         let sessions_ref = self.sessions.clone();
+        let turns_ref = self.turns.clone();
+        let state_store = self.state_store.clone();
         let messages_ref = self.messages.clone();
         let pending_perms_ref = self.pending_permissions.clone();
         let active_acp_ref = self.active_acp.clone();
         let events_tx = self.events_tx.clone();
         let msg_slot = active_message_id.clone();
+        let turn_slot = active_turn.clone();
 
         self.rt().spawn(async move {
             while let Some(ev) = acp_rx.recv().await {
@@ -829,19 +1020,57 @@ impl LocalHost {
                             session_id,
                             AgentStatus::Idle,
                         );
-                        if let Ok(wt_status) = orchestrator_git::worktree_status(&worktree_path) {
-                            if let Ok(mut guard) = sessions_ref.write()
-                                && let Some(s) = guard.iter_mut().find(|s| s.id == session_id)
-                            {
-                                s.is_dirty = wt_status.is_dirty;
-                                s.changed_files = wt_status.changed_files;
+                        Self::refresh_single_worktree_status(
+                            &sessions_ref,
+                            &events_tx,
+                            session_id,
+                            &worktree_path,
+                        );
+
+                        // Record post-turn Git tree checkpoint for Turn Diff review.
+                        if let Some(in_flight) = turn_slot.lock().ok().and_then(|mut g| g.take()) {
+                            let post_ref = format!(
+                                "refs/orchestrator/checkpoints/{session_id}/turn-{}-post",
+                                in_flight.turn_number
+                            );
+                            if let Ok(post_tree) = orchestrator_git::capture_working_tree(
+                                &worktree_path,
+                                Some(&post_ref),
+                            ) {
+                                let checkpoint = TurnCheckpoint {
+                                    turn_number: in_flight.turn_number,
+                                    prompt_summary: in_flight.prompt_summary,
+                                    pre_tree: in_flight.pre_tree,
+                                    post_tree,
+                                };
+                                if let Ok(mut guard) = turns_ref.write() {
+                                    guard
+                                        .entry(session_id)
+                                        .or_default()
+                                        .push(checkpoint.clone());
+                                }
+                                let snapshot = WorkspaceState {
+                                    projects: projects_ref
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default(),
+                                    sessions: sessions_ref
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default(),
+                                    turns: turns_ref
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default(),
+                                };
+                                let _ = state_store.save(&snapshot);
+                                let _ = events_tx.send(SessionEvent::TurnCheckpointRecorded {
+                                    session_id,
+                                    checkpoint,
+                                });
                             }
-                            let _ = events_tx.send(SessionEvent::SessionUpdated {
-                                session_id,
-                                is_dirty: wt_status.is_dirty,
-                                changed_files: wt_status.changed_files,
-                            });
                         }
+                        let _ = events_tx.send(SessionEvent::DiffUpdated { session_id });
                     }
                     AcpEvent::Error(err_msg) => {
                         if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
@@ -897,7 +1126,7 @@ impl LocalHost {
             }
         });
 
-        Ok((handle, active_message_id))
+        Ok((handle, active_message_id, active_turn))
     }
 
     fn update_session_status(
@@ -1024,6 +1253,48 @@ impl HostClient for LocalHost {
         option_id: Option<String>,
     ) -> Result<(), ProtocolError> {
         self.resolve_permission_sync(session_id, request_id, option_id)
+    }
+
+    async fn list_turns(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<TurnCheckpoint>, ProtocolError> {
+        Ok(self.turns_snapshot(session_id))
+    }
+
+    async fn get_turn_diff(
+        &self,
+        session_id: AgentSessionId,
+        turn_number: usize,
+    ) -> Result<DiffBundle, ProtocolError> {
+        self.get_turn_diff_sync(session_id, turn_number)
+    }
+
+    async fn get_branch_diff(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<DiffBundle, ProtocolError> {
+        self.get_branch_diff_sync(session_id)
+    }
+
+    async fn revert_file(
+        &self,
+        session_id: AgentSessionId,
+        file_path: String,
+    ) -> Result<(), ProtocolError> {
+        self.revert_file_sync(session_id, file_path)
+    }
+
+    async fn commit_changes(
+        &self,
+        session_id: AgentSessionId,
+        message: String,
+    ) -> Result<String, ProtocolError> {
+        self.commit_changes_sync(session_id, message)
+    }
+
+    async fn push_branch(&self, session_id: AgentSessionId) -> Result<String, ProtocolError> {
+        self.push_branch_sync(session_id)
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{AgentSessionId, AgentStatus};
+use crate::{AgentSessionId, AgentStatus, TurnCheckpoint};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -179,6 +179,13 @@ pub enum SessionEvent {
         session_id: AgentSessionId,
         message_id: Uuid,
         stop_reason: String,
+    },
+    TurnCheckpointRecorded {
+        session_id: AgentSessionId,
+        checkpoint: TurnCheckpoint,
+    },
+    DiffUpdated {
+        session_id: AgentSessionId,
     },
     PermissionRequested {
         request: PendingPermission,

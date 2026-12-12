@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod config;
+pub mod diff;
 
 pub use chat::{
     ChatMessage, ChatMessageRole, PendingPermission, PermissionChoice, SessionEvent, ToolCallItem,
@@ -8,6 +9,9 @@ pub use chat::{
 pub use config::{
     AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
     WorktreeConfig,
+};
+pub use diff::{
+    DiffBundle, DiffFile, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, TurnCheckpoint,
 };
 
 use async_trait::async_trait;
@@ -238,4 +242,28 @@ pub trait HostClient: Send + Sync {
         request_id: Uuid,
         option_id: Option<String>,
     ) -> Result<(), ProtocolError>;
+    async fn list_turns(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<TurnCheckpoint>, ProtocolError>;
+    async fn get_turn_diff(
+        &self,
+        session_id: AgentSessionId,
+        turn_number: usize,
+    ) -> Result<DiffBundle, ProtocolError>;
+    async fn get_branch_diff(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<DiffBundle, ProtocolError>;
+    async fn revert_file(
+        &self,
+        session_id: AgentSessionId,
+        file_path: String,
+    ) -> Result<(), ProtocolError>;
+    async fn commit_changes(
+        &self,
+        session_id: AgentSessionId,
+        message: String,
+    ) -> Result<String, ProtocolError>;
+    async fn push_branch(&self, session_id: AgentSessionId) -> Result<String, ProtocolError>;
 }

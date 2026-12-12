@@ -1,3 +1,10 @@
+pub mod diff;
+
+pub use diff::{
+    branch_diff, capture_working_tree, cleanup_session_checkpoints, commit_all, diff_trees,
+    parse_unified_diff, push_branch, revert_file,
+};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -324,7 +331,7 @@ pub fn remove_worktree(
     Ok(())
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
+pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     let output = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())

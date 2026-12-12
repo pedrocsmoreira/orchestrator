@@ -1,5 +1,8 @@
-use orchestrator_protocol::{AgentSessionSummary, ProjectSummary, ProtocolError};
+use orchestrator_protocol::{
+    AgentSessionId, AgentSessionSummary, ProjectSummary, ProtocolError, TurnCheckpoint,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -11,6 +14,8 @@ pub struct WorkspaceState {
     pub projects: Vec<ProjectSummary>,
     #[serde(default)]
     pub sessions: Vec<AgentSessionSummary>,
+    #[serde(default)]
+    pub turns: HashMap<AgentSessionId, Vec<TurnCheckpoint>>,
 }
 
 #[derive(Debug, Clone)]
