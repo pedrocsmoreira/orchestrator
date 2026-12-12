@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dirs.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+orchestrator-git.workspace = true
 orchestrator-host.workspace = true
 orchestrator-protocol.workspace = true
+shlex.workspace = true
 unicode-segmentation.workspace = true

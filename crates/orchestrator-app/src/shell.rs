@@ -1,3 +1,8 @@
+use crate::launchers;
+use crate::modals::{
+    AddProjectEvent, AddProjectModal, DeleteSessionEvent, DeleteSessionModal, NewAgentEvent,
+    NewAgentModal,
+};
 use crate::settings::{SettingsEvent, SettingsView};
 use crate::theme::{
     DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, HEADER_HEIGHT, SIDEBAR_DEFAULT_WIDTH,
@@ -16,7 +21,7 @@ use gpui::{
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, HostClient, HostInfo,
-    PermissionMode, ProjectSummary,
+    PermissionMode, ProjectId, ProjectSummary,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -72,6 +77,20 @@ struct DemoMessage {
     body: String,
 }
 
+#[derive(Clone)]
+enum ActiveModal {
+    Settings(Entity<SettingsView>),
+    AddProject(Entity<AddProjectModal>),
+    NewAgent(Entity<NewAgentModal>),
+    DeleteSession(Entity<DeleteSessionModal>),
+}
+
+#[derive(Debug, Clone)]
+struct NoticeBanner {
+    is_error: bool,
+    message: SharedString,
+}
+
 pub struct OrchestratorShell {
     host: Arc<LocalHost>,
     host_info: HostInfo,
@@ -83,7 +102,7 @@ pub struct OrchestratorShell {
 
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
-    settings_modal: Option<Entity<SettingsView>>,
+    active_modal: Option<ActiveModal>,
     theme: Theme,
 
     sidebar_open: bool,
@@ -99,7 +118,7 @@ pub struct OrchestratorShell {
     active_terminal_tab: usize,
 
     active_resize: Option<ResizeState>,
-    status_notice: Option<SharedString>,
+    notice: Option<NoticeBanner>,
 }
 
 impl OrchestratorShell {
@@ -116,29 +135,12 @@ impl OrchestratorShell {
 
         let mut messages = HashMap::new();
         for session in &sessions {
-            messages.insert(
-                session.id,
-                vec![
-                    DemoMessage {
-                        role: "System",
-                        body: format!(
-                            "Step 1.1 shell preview — worktree `{}` on branch `{}` (harness: {}).",
-                            session.worktree_path.display(),
-                            session.branch,
-                            session.harness_name
-                        ),
-                    },
-                    DemoMessage {
-                        role: "Assistant",
-                        body: "Type a message below and press Enter (or click Send) to test raw GPUI text input, focus, and scrollable conversation layout. Real ACP streaming arrives in Step 1.4.".to_string(),
-                    },
-                ],
-            );
+            messages.insert(session.id, Self::initial_messages_for(session));
         }
 
         let composer = cx.new(|cx| {
             TextInput::new(
-                "Message agent (press Enter to test input & scroll)...",
+                "Message agent (ACP streaming connects in Step 1.4)...",
                 theme,
                 cx,
             )
@@ -172,7 +174,7 @@ impl OrchestratorShell {
             messages,
             focus_handle: cx.focus_handle(),
             composer,
-            settings_modal: None,
+            active_modal: None,
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -184,8 +186,21 @@ impl OrchestratorShell {
             terminal_tabs: vec![format!("{shell_name} (1)")],
             active_terminal_tab: 0,
             active_resize: None,
-            status_notice: None,
+            notice: None,
         }
+    }
+
+    fn initial_messages_for(session: &AgentSessionSummary) -> Vec<DemoMessage> {
+        vec![DemoMessage {
+            role: "System",
+            body: format!(
+                "Isolated Git worktree ready at `{}` on branch `{}` (base: `{}`, harness: {}). Use Open in IDE or External Terminal above, or start ACP chat in Step 1.4.",
+                session.worktree_path.display(),
+                session.branch,
+                session.base_branch,
+                session.harness_name
+            ),
+        }]
     }
 
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -197,8 +212,28 @@ impl OrchestratorShell {
         self.sessions.iter().find(|s| s.id == id)
     }
 
+    fn set_info_notice(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(NoticeBanner {
+            is_error: false,
+            message: msg.into(),
+        });
+        cx.notify();
+    }
+
+    fn set_error_notice(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(NoticeBanner {
+            is_error: true,
+            message: msg.into(),
+        });
+        cx.notify();
+    }
+
     fn append_user_message(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session_id else {
+            self.set_error_notice(
+                "Create or select an agent worktree first before messaging.",
+                cx,
+            );
             return;
         };
         let mode = self
@@ -214,18 +249,18 @@ impl OrchestratorShell {
         entry.push(DemoMessage {
             role: "Assistant",
             body: format!(
-                "[Step 1.1 echo • {} mode] Received: \"{}\"",
+                "[Local preview • {} mode] Received: \"{}\" (Live ACP harness connects in Step 1.4)",
                 mode.label(),
                 text
             ),
         });
-        self.status_notice = None;
+        self.notice = None;
         cx.notify();
     }
 
     fn select_session(&mut self, session_id: AgentSessionId, cx: &mut Context<Self>) {
         self.active_session_id = Some(session_id);
-        self.status_notice = None;
+        self.notice = None;
         cx.notify();
     }
 
@@ -241,7 +276,210 @@ impl OrchestratorShell {
             let _ = host.set_permission_mode(session_id, mode).await;
         })
         .detach();
-        self.status_notice = Some(format!("Permission mode set to {} ({})", mode.label(), mode.description()).into());
+        self.set_info_notice(
+            format!("Permission mode set to {} ({})", mode.label(), mode.description()),
+            cx,
+        );
+    }
+
+    fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
+        match self.host.refresh_worktree_statuses_sync() {
+            Ok(updated) => {
+                self.sessions = updated;
+                self.set_info_notice("Refreshed Git worktree statuses.", cx);
+            }
+            Err(err) => {
+                self.set_error_notice(err.to_string(), cx);
+            }
+        }
+    }
+
+    fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        match self.host.remove_project_sync(project_id) {
+            Ok(()) => {
+                self.projects = self.host.projects_snapshot();
+                self.sessions = self.host.sessions_snapshot();
+                if let Some(active) = self.active_session_id
+                    && !self.sessions.iter().any(|s| s.id == active)
+                {
+                    self.active_session_id = self.sessions.first().map(|s| s.id);
+                }
+                self.set_info_notice("Removed repository from Orchestrator.", cx);
+            }
+            Err(err) => {
+                self.set_error_notice(err.to_string(), cx);
+            }
+        }
+    }
+
+    fn launch_ide_for_active(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.active_session().cloned() else {
+            self.set_error_notice("Select or create an agent worktree first.", cx);
+            return;
+        };
+        match launchers::open_in_ide(&self.config.external_tools, &session.worktree_path) {
+            Ok(msg) => self.set_info_notice(msg, cx),
+            Err(err) => self.set_error_notice(err, cx),
+        }
+    }
+
+    fn launch_external_terminal_for_active(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.active_session().cloned() else {
+            self.set_error_notice("Select or create an agent worktree first.", cx);
+            return;
+        };
+        match launchers::open_in_external_terminal(
+            &self.config.external_tools,
+            &session.worktree_path,
+        ) {
+            Ok(msg) => self.set_info_notice(msg, cx),
+            Err(err) => self.set_error_notice(err, cx),
+        }
+    }
+
+    fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| SettingsView::new(host, theme, cx));
+
+        cx.subscribe(&modal, |this, _, event: &SettingsEvent, cx| match event {
+            SettingsEvent::Saved(new_config) => {
+                this.config = new_config.clone();
+                if let Some(default_harness) = new_config.default_harness() {
+                    this.set_info_notice(
+                        format!(
+                            "Settings saved • Default harness: {} ({}) • IDE: {}",
+                            default_harness.name,
+                            default_harness.command_preview(),
+                            new_config.external_tools.ide_preset.label()
+                        ),
+                        cx,
+                    );
+                }
+            }
+            SettingsEvent::Closed => {
+                this.active_modal = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let modal_focus = modal.focus_handle(cx);
+        window.focus(&modal_focus, cx);
+        self.active_modal = Some(ActiveModal::Settings(modal));
+        cx.notify();
+    }
+
+    fn open_add_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| AddProjectModal::new(host, theme, cx));
+
+        cx.subscribe(&modal, |this, _, event: &AddProjectEvent, cx| match event {
+            AddProjectEvent::Added(project) => {
+                this.projects = this.host.projects_snapshot();
+                this.active_modal = None;
+                this.set_info_notice(
+                    format!(
+                        "Added repository `{}` (default branch: `{}`). Click + Agent to spin up a worktree.",
+                        project.name, project.default_branch
+                    ),
+                    cx,
+                );
+            }
+            AddProjectEvent::Closed => {
+                this.active_modal = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let focus = modal.read(cx).initial_focus_handle(cx);
+        window.focus(&focus, cx);
+        self.active_modal = Some(ActiveModal::AddProject(modal));
+        cx.notify();
+    }
+
+    fn open_new_agent_modal(
+        &mut self,
+        project_id: Option<ProjectId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_project_id) =
+            project_id.or_else(|| self.projects.first().map(|p| p.id))
+        else {
+            self.open_add_project_modal(window, cx);
+            return;
+        };
+
+        let host = self.host.clone();
+        let projects = self.projects.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| NewAgentModal::new(host, projects, target_project_id, theme, cx));
+
+        cx.subscribe(&modal, |this, _, event: &NewAgentEvent, cx| match event {
+            NewAgentEvent::Created(session) => {
+                this.sessions = this.host.sessions_snapshot();
+                this.messages
+                    .insert(session.id, Self::initial_messages_for(session));
+                this.active_session_id = Some(session.id);
+                this.active_modal = None;
+                this.set_info_notice(
+                    format!(
+                        "Created worktree `{}` on branch `{}`.",
+                        session.worktree_path.display(),
+                        session.branch
+                    ),
+                    cx,
+                );
+            }
+            NewAgentEvent::Closed => {
+                this.active_modal = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let focus = modal.read(cx).initial_focus_handle(cx);
+        window.focus(&focus, cx);
+        self.active_modal = Some(ActiveModal::NewAgent(modal));
+        cx.notify();
+    }
+
+    fn open_delete_session_modal(
+        &mut self,
+        session: AgentSessionSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.host.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| DeleteSessionModal::new(host, session, theme, cx));
+
+        cx.subscribe(
+            &modal,
+            |this, _, event: &DeleteSessionEvent, cx| match event {
+                DeleteSessionEvent::Deleted(deleted_id) => {
+                    this.sessions = this.host.sessions_snapshot();
+                    this.messages.remove(deleted_id);
+                    if this.active_session_id == Some(*deleted_id) {
+                        this.active_session_id = this.sessions.first().map(|s| s.id);
+                    }
+                    this.active_modal = None;
+                    this.set_info_notice("Deleted agent worktree cleanly.", cx);
+                }
+                DeleteSessionEvent::Closed => {
+                    this.active_modal = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        let focus = modal.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.active_modal = Some(ActiveModal::DeleteSession(modal));
         cx.notify();
     }
 
@@ -270,49 +508,12 @@ impl OrchestratorShell {
         cx.notify();
     }
 
-    fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_modal.is_some() {
-            return;
-        }
-        let host = self.host.clone();
-        let theme = self.theme;
-        let modal = cx.new(|cx| SettingsView::new(host, theme, cx));
-
-        cx.subscribe(&modal, |this, _, event: &SettingsEvent, cx| match event {
-            SettingsEvent::Saved(new_config) => {
-                this.config = new_config.clone();
-                if let Some(default_harness) = new_config.default_harness() {
-                    this.status_notice = Some(
-                        format!(
-                            "Settings saved • Default harness: {} ({}) • IDE: {}",
-                            default_harness.name,
-                            default_harness.command_preview(),
-                            new_config.external_tools.ide_preset.label()
-                        )
-                        .into(),
-                    );
-                }
-                cx.notify();
-            }
-            SettingsEvent::Closed => {
-                this.settings_modal = None;
-                cx.notify();
-            }
-        })
-        .detach();
-
-        let modal_focus = modal.focus_handle(cx);
-        window.focus(&modal_focus, cx);
-        self.settings_modal = Some(modal);
-        cx.notify();
-    }
-
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_modal(window, cx);
     }
 
     fn on_close_modal(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_modal.take().is_some() {
+        if self.active_modal.take().is_some() {
             cx.notify();
         }
     }
@@ -382,7 +583,7 @@ impl OrchestratorShell {
         let sidebar_open = self.sidebar_open;
         let diff_open = self.diff_open;
         let terminal_open = self.terminal_open;
-        let settings_open = self.settings_modal.is_some();
+        let settings_open = matches!(self.active_modal, Some(ActiveModal::Settings(_)));
         let ide_label = format!("Open in {}", self.config.external_tools.ide_preset.label());
         let term_label = self.config.external_tools.terminal_preset.label();
 
@@ -393,7 +594,6 @@ impl OrchestratorShell {
         let view_for_term = cx.entity();
         let view_for_settings = cx.entity();
 
-        // Reserve space for native macOS traffic lights when using an integrated titlebar.
         let left_inset = if cfg!(target_os = "macos") {
             px(76.0)
         } else {
@@ -459,14 +659,7 @@ impl OrchestratorShell {
                         &theme,
                         move |_, cx| {
                             view_for_ide.update(cx, |this, cx| {
-                                let cmd = this.config.external_tools.resolved_ide_command();
-                                this.status_notice = Some(
-                                    format!(
-                                        "Open in IDE (configured: `{cmd}`) will launch on real worktrees in Step 1.3."
-                                    )
-                                    .into(),
-                                );
-                                cx.notify();
+                                this.launch_ide_for_active(cx);
                             });
                         },
                     ))
@@ -478,14 +671,7 @@ impl OrchestratorShell {
                         &theme,
                         move |_, cx| {
                             view_for_ext_term.update(cx, |this, cx| {
-                                this.status_notice = Some(
-                                    format!(
-                                        "External terminal ({}) will open in real worktrees in Step 1.3.",
-                                        this.config.external_tools.terminal_preset.label()
-                                    )
-                                    .into(),
-                                );
-                                cx.notify();
+                                this.launch_external_terminal_for_active(cx);
                             });
                         },
                     ))
@@ -545,7 +731,8 @@ impl OrchestratorShell {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let active_id = self.active_session_id;
-        let view_new_agent = cx.entity();
+        let view_add_repo = cx.entity();
+        let view_refresh = cx.entity();
 
         div()
             .flex()
@@ -568,21 +755,17 @@ impl OrchestratorShell {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child("WORKSPACES & AGENTS"),
+                            .child("REPOSITORIES"),
                     )
                     .child(button(
-                        "new-agent-btn",
-                        "+ Agent",
+                        "add-repo-btn",
+                        "+ Repo",
                         ButtonVariant::Secondary,
                         ButtonSize::Sm,
                         &theme,
-                        move |_, cx| {
-                            view_new_agent.update(cx, |this, cx| {
-                                this.status_notice = Some(
-                                    "Creating isolated Git worktrees per agent arrives in Step 1.3."
-                                        .into(),
-                                );
-                                cx.notify();
+                        move |window, cx| {
+                            view_add_repo.update(cx, |this, cx| {
+                                this.open_add_project_modal(window, cx);
                             });
                         },
                     )),
@@ -597,13 +780,42 @@ impl OrchestratorShell {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
+                    .when(self.projects.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded_md()
+                                .bg(theme.bg_panel)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("No repositories yet"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Click + Repo above to register a local Git repository and create isolated agent worktrees."),
+                                ),
+                        )
+                    })
                     .children(self.projects.iter().map(|project| {
+                        let project_id = project.id;
                         let project_sessions: Vec<_> = self
                             .sessions
                             .iter()
                             .filter(|s| s.project_id == project.id)
                             .cloned()
                             .collect();
+
+                        let view_new_agent = cx.entity();
+                        let view_remove_repo = cx.entity();
 
                         div()
                             .flex()
@@ -618,21 +830,78 @@ impl OrchestratorShell {
                                     .py(px(4.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .child(project.name.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(project.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(project.default_branch.clone()),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child(project.default_branch.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(button(
+                                                SharedString::from(format!(
+                                                    "new-agent-for-{project_id}"
+                                                )),
+                                                "+ Agent",
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                &theme,
+                                                move |window, cx| {
+                                                    view_new_agent.update(cx, |this, cx| {
+                                                        this.open_new_agent_modal(
+                                                            Some(project_id),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ))
+                                            .child(button(
+                                                SharedString::from(format!(
+                                                    "remove-repo-{project_id}"
+                                                )),
+                                                "×",
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                &theme,
+                                                move |_, cx| {
+                                                    view_remove_repo.update(cx, |this, cx| {
+                                                        this.remove_project(project_id, cx);
+                                                    });
+                                                },
+                                            )),
                                     ),
                             )
+                            .when(project_sessions.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("No agent worktrees yet."),
+                                )
+                            })
                             .children(project_sessions.into_iter().map(|session| {
                                 let is_selected = Some(session.id) == active_id;
                                 let session_id = session.id;
-                                let view = cx.entity();
+                                let session_for_delete = session.clone();
+                                let view_select = cx.entity();
+                                let view_delete = cx.entity();
                                 let dot_color = match session.status {
                                     AgentStatus::Idle => theme.status_idle,
                                     AgentStatus::Running => theme.status_running,
@@ -668,7 +937,7 @@ impl OrchestratorShell {
                                         }
                                     })
                                     .on_click(move |_, _, cx| {
-                                        view.update(cx, |this, cx| {
+                                        view_select.update(cx, |this, cx| {
                                             this.select_session(session_id, cx);
                                         });
                                     })
@@ -683,6 +952,7 @@ impl OrchestratorShell {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.0))
+                                                    .min_w_0()
                                                     .child(
                                                         div()
                                                             .size(px(7.0))
@@ -696,27 +966,100 @@ impl OrchestratorShell {
                                                             .child(session.name.clone()),
                                                     ),
                                             )
-                                            .child(mode_badge(session.permission_mode, &theme)),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(mode_badge(
+                                                        session.permission_mode,
+                                                        &theme,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "delete-agent-{}",
+                                                                session.id
+                                                            )))
+                                                            .px(px(4.0))
+                                                            .rounded_sm()
+                                                            .text_size(px(12.0))
+                                                            .text_color(theme.text_muted)
+                                                            .hover(|s| {
+                                                                s.bg(theme.diff_del_bg)
+                                                                    .text_color(theme.diff_del_text)
+                                                            })
+                                                            .child("×")
+                                                            .on_click(move |_, window, cx| {
+                                                                cx.stop_propagation();
+                                                                view_delete.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.open_delete_session_modal(
+                                                                            session_for_delete
+                                                                                .clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child(session.branch.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(session.branch.clone()),
+                                            )
+                                            .when(session.is_dirty, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.status_attention)
+                                                        .child(format!(
+                                                            "• {} mod",
+                                                            session.changed_files
+                                                        )),
+                                                )
+                                            }),
                                     )
                             }))
                     })),
             )
             .child(
                 div()
+                    .flex()
                     .flex_none()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
                     .border_t_1()
                     .border_color(theme.border_subtle)
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child("⌘B Sidebar • ⌘⇧D Diff • ⌘J Term • ⌘, Settings"),
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("⌘B • ⌘⇧D • ⌘J • ⌘,"),
+                    )
+                    .child(button(
+                        "refresh-worktrees-btn",
+                        "Refresh",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_refresh.update(cx, |this, cx| this.refresh_worktrees(cx));
+                        },
+                    )),
             )
     }
 
@@ -736,6 +1079,8 @@ impl OrchestratorShell {
 
         let composer_for_send = self.composer.clone();
         let view_for_send = cx.entity();
+        let view_empty_add_repo = cx.entity();
+        let view_empty_new_agent = cx.entity();
 
         div()
             .flex()
@@ -757,9 +1102,11 @@ impl OrchestratorShell {
                     .border_color(theme.border_subtle)
                     .bg(theme.bg_panel)
                     .child(if let Some(session) = &active_session {
+                        let reveal_path = session.worktree_path.clone();
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .child(
                                 div()
@@ -779,11 +1126,26 @@ impl OrchestratorShell {
                                 theme.text_muted,
                                 theme.border_subtle,
                             ))
+                            .child(
+                                div()
+                                    .id("reveal-worktree-path")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                                    .child(format!("📂 {}", session.worktree_path.display()))
+                                    .on_click(move |_, _, cx| {
+                                        cx.reveal_path(&reveal_path);
+                                    }),
+                            )
                     } else {
                         div()
                             .text_size(px(13.0))
                             .text_color(theme.text_muted)
-                            .child("No active agent selected")
+                            .child("No active agent worktree selected")
                     })
                     .child(if let Some(session) = &active_session {
                         div().child(status_badge(session.status, &theme))
@@ -791,21 +1153,93 @@ impl OrchestratorShell {
                         div()
                     }),
             )
-            .when_some(self.status_notice.clone(), |el, notice| {
+            .when_some(self.notice.clone(), |el, notice| {
                 el.child(
                     div()
                         .flex_none()
                         .px(px(16.0))
                         .py(px(6.0))
-                        .bg(theme.accent_soft)
+                        .bg(if notice.is_error {
+                            theme.diff_del_bg
+                        } else {
+                            theme.accent_soft
+                        })
                         .border_b_1()
-                        .border_color(theme.border_default)
+                        .border_color(if notice.is_error {
+                            theme.status_error
+                        } else {
+                            theme.border_default
+                        })
                         .text_size(px(12.0))
-                        .text_color(theme.text_primary)
-                        .child(notice),
+                        .text_color(if notice.is_error {
+                            theme.diff_del_text
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(notice.message),
                 )
             })
-            .child(
+            .child(if active_session.is_none() {
+                // Empty state onboarding
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .p(px(24.0))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .text_color(theme.text_primary)
+                            .child(if self.projects.is_empty() {
+                                "Add a Local Git Repository"
+                            } else {
+                                "Create an Agent Worktree"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_muted)
+                            .child(if self.projects.is_empty() {
+                                "Register any local Git repo to spin up isolated per-agent worktrees."
+                            } else {
+                                "Create an isolated Git worktree for your agent, then open it in your IDE or terminal."
+                            }),
+                    )
+                    .child(if self.projects.is_empty() {
+                        button(
+                            "empty-add-repo-btn",
+                            "+ Add Git Repository",
+                            ButtonVariant::Primary,
+                            ButtonSize::Md,
+                            &theme,
+                            move |window, cx| {
+                                view_empty_add_repo.update(cx, |this, cx| {
+                                    this.open_add_project_modal(window, cx);
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        button(
+                            "empty-new-agent-btn",
+                            "+ New Agent Worktree",
+                            ButtonVariant::Primary,
+                            ButtonSize::Md,
+                            &theme,
+                            move |window, cx| {
+                                view_empty_new_agent.update(cx, |this, cx| {
+                                    this.open_new_agent_modal(None, window, cx);
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    })
+                    .into_any_element()
+            } else {
                 // Scrollable conversation stream
                 div()
                     .id("conversation-scroll")
@@ -851,8 +1285,9 @@ impl OrchestratorShell {
                                     .text_color(theme.text_primary)
                                     .child(msg.body),
                             )
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             .child(
                 // Prompt composer dock + Plan / Edit / Auto mode switcher
                 div()
@@ -951,22 +1386,20 @@ impl OrchestratorShell {
             },
         ];
 
-        let preview_lines: Vec<(&str, &str)> = match self.diff_tab {
-            DiffTab::Turn => vec![
-                ("ctx", "  pub enum PermissionMode {"),
-                ("del", "-     Supervised,"),
-                ("add", "+     Plan,"),
-                ("add", "+     Edit,"),
-                ("add", "+     Auto,"),
-                ("ctx", "  }"),
-            ],
-            DiffTab::Branch => vec![
-                ("ctx", "  // Aggregate branch changes (placeholder)"),
-                ("add", "+ crates/orchestrator-protocol/src/lib.rs"),
-                ("add", "+ crates/orchestrator-host/src/lib.rs"),
-                ("add", "+ crates/orchestrator-app/src/shell.rs"),
-                ("ctx", "  // Real Git turn/branch diffs arrive in Step 1.6"),
-            ],
+        let summary_text = if let Some(session) = self.active_session() {
+            if session.is_dirty {
+                format!(
+                    "{} modified file(s) in `{}` — full line-by-line Turn/Branch Diff view arrives in Step 1.6.",
+                    session.changed_files, session.branch
+                )
+            } else {
+                format!(
+                    "Working tree `{}` is clean — full Turn/Branch Diff view arrives in Step 1.6.",
+                    session.branch
+                )
+            }
+        } else {
+            "Select an agent worktree to inspect diffs (Step 1.6).".to_string()
         };
 
         div()
@@ -1006,56 +1439,16 @@ impl OrchestratorShell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded_sm()
+                            .p(px(12.0))
+                            .rounded_md()
                             .bg(theme.bg_elevated)
                             .border_1()
                             .border_color(theme.border_subtle)
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_primary)
-                                    .child("crates/orchestrator-protocol/src/lib.rs"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.diff_add_text)
-                                    .child("+3  -1"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .bg(theme.bg_terminal)
-                            .children(preview_lines.into_iter().map(|(kind, line)| {
-                                let (bg, text_color) = match kind {
-                                    "add" => (theme.diff_add_bg, theme.diff_add_text),
-                                    "del" => (theme.diff_del_bg, theme.diff_del_text),
-                                    _ => (gpui::transparent_black(), theme.text_secondary),
-                                };
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(3.0))
-                                    .bg(bg)
-                                    .text_size(px(12.0))
-                                    .text_color(text_color)
-                                    .child(line)
-                            })),
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(summary_text),
                     ),
             )
     }
@@ -1137,7 +1530,7 @@ impl OrchestratorShell {
                                 move |_, cx| {
                                     view_add.update(cx, |this, cx| {
                                         let shell_name = std::path::Path::new(
-                                            &this.host_info.default_shell,
+                                            this.effective_shell(),
                                         )
                                         .file_name()
                                         .and_then(|s| s.to_str())
@@ -1340,6 +1733,11 @@ impl Render for OrchestratorShell {
                         .child(self.render_diff_panel(cx))
                     }),
             )
-            .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
+            .when_some(self.active_modal.clone(), |el, modal| match modal {
+                ActiveModal::Settings(view) => el.child(view),
+                ActiveModal::AddProject(view) => el.child(view),
+                ActiveModal::NewAgent(view) => el.child(view),
+                ActiveModal::DeleteSession(view) => el.child(view),
+            })
     }
 }

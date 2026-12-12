@@ -3221,11 +3221,22 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "orchestrator-app"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "gpui",
  "gpui_platform",
+ "orchestrator-git",
  "orchestrator-host",
  "orchestrator-protocol",
+ "shlex",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "orchestrator-git"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "thiserror",
 ]
 
 [[package]]
@@ -3234,7 +3245,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "dirs",
+ "orchestrator-git",
  "orchestrator-protocol",
+ "serde",
+ "serde_json",
  "tokio",
  "toml 0.8.23",
 ]

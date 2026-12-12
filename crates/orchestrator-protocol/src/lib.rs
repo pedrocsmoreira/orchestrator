@@ -118,6 +118,8 @@ pub struct ProjectSummary {
     pub name: String,
     pub root_path: PathBuf,
     pub default_branch: String,
+    #[serde(default)]
+    pub worktree_dir_override: Option<PathBuf>,
 }
 
 /// Summary of an individual agent session running in an isolated Git worktree.
@@ -127,10 +129,28 @@ pub struct AgentSessionSummary {
     pub project_id: ProjectId,
     pub name: String,
     pub branch: String,
+    #[serde(default)]
+    pub base_branch: String,
     pub worktree_path: PathBuf,
+    #[serde(default)]
+    pub harness_id: String,
     pub harness_name: String,
     pub status: AgentStatus,
     pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub is_dirty: bool,
+    #[serde(default)]
+    pub changed_files: usize,
+}
+
+/// Parameters for creating a new isolated agent session + Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub project_id: ProjectId,
+    pub name: String,
+    pub base_branch: Option<String>,
+    pub harness_id: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
 }
 
 #[derive(Debug, Error)]
@@ -140,6 +160,12 @@ pub enum ProtocolError {
 
     #[error("project not found: {0}")]
     ProjectNotFound(ProjectId),
+
+    #[error("project is already registered: {0}")]
+    ProjectAlreadyExists(PathBuf),
+
+    #[error("git error: {0}")]
+    Git(String),
 
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
@@ -162,7 +188,23 @@ pub trait HostClient: Send + Sync {
     async fn get_config(&self) -> Result<AppConfig, ProtocolError>;
     async fn save_config(&self, config: AppConfig) -> Result<(), ProtocolError>;
     async fn list_projects(&self) -> Result<Vec<ProjectSummary>, ProtocolError>;
+    async fn add_project(
+        &self,
+        path: PathBuf,
+        worktree_dir_override: Option<PathBuf>,
+    ) -> Result<ProjectSummary, ProtocolError>;
+    async fn remove_project(&self, project_id: ProjectId) -> Result<(), ProtocolError>;
     async fn list_sessions(&self) -> Result<Vec<AgentSessionSummary>, ProtocolError>;
+    async fn create_session(
+        &self,
+        req: CreateSessionRequest,
+    ) -> Result<AgentSessionSummary, ProtocolError>;
+    async fn delete_session(
+        &self,
+        session_id: AgentSessionId,
+        delete_branch: bool,
+    ) -> Result<(), ProtocolError>;
+    async fn refresh_worktree_statuses(&self) -> Result<Vec<AgentSessionSummary>, ProtocolError>;
     async fn set_permission_mode(
         &self,
         session_id: AgentSessionId,

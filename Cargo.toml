@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/orchestrator-protocol",
+    "crates/orchestrator-git",
     "crates/orchestrator-host",
     "crates/orchestrator-app",
 ]
@@ -17,6 +18,8 @@ dirs = "6.0.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "2.0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 toml = "0.8.23"
@@ -24,4 +27,5 @@ unicode-segmentation = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 orchestrator-protocol = { path = "crates/orchestrator-protocol" }
+orchestrator-git = { path = "crates/orchestrator-git" }
 orchestrator-host = { path = "crates/orchestrator-host" }
