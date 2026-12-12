@@ -20,11 +20,12 @@ use gpui::{
 };
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
-    AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, HostClient, HostInfo,
-    PermissionMode, ProjectId, ProjectSummary,
+    AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
+    HostClient, HostInfo, PermissionMode, ProjectId, ProjectSummary, SessionEvent, ToolCallState,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use uuid::Uuid;
 
 actions!(
     orchestrator_shell,
@@ -71,12 +72,6 @@ struct ResizeState {
     start_size: f32,
 }
 
-#[derive(Debug, Clone)]
-struct DemoMessage {
-    role: &'static str,
-    body: String,
-}
-
 #[derive(Clone)]
 enum ActiveModal {
     Settings(Entity<SettingsView>),
@@ -98,7 +93,9 @@ pub struct OrchestratorShell {
     projects: Vec<ProjectSummary>,
     sessions: Vec<AgentSessionSummary>,
     active_session_id: Option<AgentSessionId>,
-    messages: HashMap<AgentSessionId, Vec<DemoMessage>>,
+    messages: HashMap<AgentSessionId, Vec<ChatMessage>>,
+    expanded_thoughts: HashSet<Uuid>,
+    expanded_tools: HashSet<String>,
 
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
@@ -135,12 +132,12 @@ impl OrchestratorShell {
 
         let mut messages = HashMap::new();
         for session in &sessions {
-            messages.insert(session.id, Self::initial_messages_for(session));
+            messages.insert(session.id, host.messages_snapshot(session.id));
         }
 
         let composer = cx.new(|cx| {
             TextInput::new(
-                "Message agent (ACP streaming connects in Step 1.4)...",
+                "Prompt agent via ACP (Enter to send)...",
                 theme,
                 cx,
             )
@@ -148,7 +145,23 @@ impl OrchestratorShell {
 
         cx.subscribe(&composer, |this, _input, event: &TextInputEvent, cx| {
             if let TextInputEvent::Submit(text) = event {
-                this.append_user_message(text.clone(), cx);
+                this.submit_prompt(text.clone(), cx);
+            }
+        })
+        .detach();
+
+        // Subscribe to real-time ACP & worktree events from LocalHost.
+        let events_rx = host.subscribe_events();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events_rx.recv().await {
+                let updated = cx.update(|cx| {
+                    this.update(cx, |shell, cx| {
+                        shell.apply_host_event(event, cx);
+                    })
+                });
+                if updated.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -172,6 +185,8 @@ impl OrchestratorShell {
             sessions,
             active_session_id,
             messages,
+            expanded_thoughts: HashSet::new(),
+            expanded_tools: HashSet::new(),
             focus_handle: cx.focus_handle(),
             composer,
             active_modal: None,
@@ -190,21 +205,106 @@ impl OrchestratorShell {
         }
     }
 
-    fn initial_messages_for(session: &AgentSessionSummary) -> Vec<DemoMessage> {
-        vec![DemoMessage {
-            role: "System",
-            body: format!(
-                "Isolated Git worktree ready at `{}` on branch `{}` (base: `{}`, harness: {}). Use Open in IDE or External Terminal above, or start ACP chat in Step 1.4.",
-                session.worktree_path.display(),
-                session.branch,
-                session.base_branch,
-                session.harness_name
-            ),
-        }]
-    }
-
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.focus_handle(cx)
+    }
+
+    fn apply_host_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
+        match event {
+            SessionEvent::StatusChanged { session_id, status } => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    session.status = status;
+                }
+            }
+            SessionEvent::SessionUpdated {
+                session_id,
+                is_dirty,
+                changed_files,
+            } => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    session.is_dirty = is_dirty;
+                    session.changed_files = changed_files;
+                }
+            }
+            SessionEvent::MessageAdded {
+                session_id,
+                message,
+            } => {
+                let list = self.messages.entry(session_id).or_default();
+                if !list.iter().any(|m| m.id == message.id) {
+                    if message.role == ChatMessageRole::System {
+                        let insert_pos = list
+                            .iter()
+                            .rposition(|m| m.role == ChatMessageRole::System)
+                            .map(|idx| idx + 1)
+                            .unwrap_or(0);
+                        list.insert(insert_pos, message);
+                    } else {
+                        list.push(message);
+                    }
+                }
+            }
+            SessionEvent::AssistantTextDelta {
+                session_id,
+                message_id,
+                delta,
+            } => {
+                if let Some(list) = self.messages.get_mut(&session_id)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.text.push_str(&delta);
+                }
+            }
+            SessionEvent::AssistantThoughtDelta {
+                session_id,
+                message_id,
+                delta,
+            } => {
+                if let Some(list) = self.messages.get_mut(&session_id)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.thoughts.push_str(&delta);
+                }
+            }
+            SessionEvent::ToolCallUpserted {
+                session_id,
+                message_id,
+                tool_call,
+            } => {
+                if let Some(list) = self.messages.get_mut(&session_id)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.upsert_tool_call(tool_call);
+                }
+            }
+            SessionEvent::TurnCompleted {
+                session_id,
+                message_id,
+                stop_reason,
+            } => {
+                if let Some(list) = self.messages.get_mut(&session_id)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.is_streaming = false;
+                    msg.stop_reason = Some(stop_reason);
+                }
+                if self.active_session_id == Some(session_id) {
+                    self.notice = None;
+                }
+            }
+            SessionEvent::Error {
+                session_id,
+                message,
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    self.notice = Some(NoticeBanner {
+                        is_error: true,
+                        message: message.into(),
+                    });
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn active_session(&self) -> Option<&AgentSessionSummary> {
@@ -228,7 +328,7 @@ impl OrchestratorShell {
         cx.notify();
     }
 
-    fn append_user_message(&mut self, text: String, cx: &mut Context<Self>) {
+    fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session_id else {
             self.set_error_notice(
                 "Create or select an agent worktree first before messaging.",
@@ -236,26 +336,23 @@ impl OrchestratorShell {
             );
             return;
         };
-        let mode = self
-            .active_session()
-            .map(|s| s.permission_mode)
-            .unwrap_or_default();
 
-        let entry = self.messages.entry(session_id).or_default();
-        entry.push(DemoMessage {
-            role: "You",
-            body: text.clone(),
-        });
-        entry.push(DemoMessage {
-            role: "Assistant",
-            body: format!(
-                "[Local preview • {} mode] Received: \"{}\" (Live ACP harness connects in Step 1.4)",
-                mode.label(),
-                text
-            ),
-        });
         self.notice = None;
-        cx.notify();
+        if let Err(err) = self.host.send_prompt_sync(session_id, text) {
+            self.set_error_notice(err.to_string(), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn cancel_active_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id else {
+            return;
+        };
+        match self.host.cancel_turn_sync(session_id) {
+            Ok(()) => self.set_info_notice("Cancelling active ACP turn…", cx),
+            Err(err) => self.set_error_notice(err.to_string(), cx),
+        }
     }
 
     fn select_session(&mut self, session_id: AgentSessionId, cx: &mut Context<Self>) {
@@ -422,7 +519,7 @@ impl OrchestratorShell {
             NewAgentEvent::Created(session) => {
                 this.sessions = this.host.sessions_snapshot();
                 this.messages
-                    .insert(session.id, Self::initial_messages_for(session));
+                    .insert(session.id, this.host.messages_snapshot(session.id));
                 this.active_session_id = Some(session.id);
                 this.active_modal = None;
                 this.set_info_notice(
@@ -1077,10 +1174,16 @@ impl OrchestratorShell {
             .cloned()
             .unwrap_or_default();
 
+        let view_for_msgs = cx.entity();
         let composer_for_send = self.composer.clone();
         let view_for_send = cx.entity();
+        let view_for_cancel = cx.entity();
         let view_empty_add_repo = cx.entity();
         let view_empty_new_agent = cx.entity();
+        let is_running = active_session
+            .as_ref()
+            .map(|s| s.status == AgentStatus::Running)
+            .unwrap_or(false);
 
         div()
             .flex()
@@ -1251,40 +1354,7 @@ impl OrchestratorShell {
                     .flex_col()
                     .gap(px(12.0))
                     .children(messages.into_iter().map(|msg| {
-                        let is_user = msg.role == "You";
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .p(px(12.0))
-                            .rounded_md()
-                            .bg(if is_user {
-                                theme.bg_elevated
-                            } else {
-                                theme.bg_panel
-                            })
-                            .border_1()
-                            .border_color(if is_user {
-                                theme.border_default
-                            } else {
-                                theme.border_subtle
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(if is_user {
-                                        theme.border_focus
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .child(msg.role),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme.text_primary)
-                                    .child(msg.body),
-                            )
+                        self.render_chat_message(msg, view_for_msgs.clone())
                     }))
                     .into_any_element()
             })
@@ -1305,22 +1375,39 @@ impl OrchestratorShell {
                             .items_center()
                             .gap(px(8.0))
                             .child(self.composer.clone())
-                            .child(button(
-                                "send-prompt-btn",
-                                "Send",
-                                ButtonVariant::Primary,
-                                ButtonSize::Md,
-                                &theme,
-                                move |window, cx| {
-                                    let maybe_text = composer_for_send
-                                        .update(cx, |input, cx| input.take_trimmed(window, cx));
-                                    if let Some(text) = maybe_text {
-                                        view_for_send.update(cx, |this, cx| {
-                                            this.append_user_message(text, cx);
+                            .child(if is_running {
+                                button(
+                                    "stop-turn-btn",
+                                    "Stop",
+                                    ButtonVariant::Danger,
+                                    ButtonSize::Md,
+                                    &theme,
+                                    move |_, cx| {
+                                        view_for_cancel.update(cx, |this, cx| {
+                                            this.cancel_active_turn(cx);
                                         });
-                                    }
-                                },
-                            )),
+                                    },
+                                )
+                                .into_any_element()
+                            } else {
+                                button(
+                                    "send-prompt-btn",
+                                    "Send",
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Md,
+                                    &theme,
+                                    move |window, cx| {
+                                        let maybe_text = composer_for_send
+                                            .update(cx, |input, cx| input.take_trimmed(window, cx));
+                                        if let Some(text) = maybe_text {
+                                            view_for_send.update(cx, |this, cx| {
+                                                this.submit_prompt(text, cx);
+                                            });
+                                        }
+                                    },
+                                )
+                                .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -1367,6 +1454,273 @@ impl OrchestratorShell {
                             ),
                     ),
             )
+    }
+
+    fn render_chat_message(&self, msg: ChatMessage, view: Entity<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let msg_id = msg.id;
+
+        let (role_label, bg, border, role_color) = match msg.role {
+            ChatMessageRole::User => (
+                "You",
+                theme.bg_elevated,
+                theme.border_default,
+                theme.border_focus,
+            ),
+            ChatMessageRole::Assistant => (
+                "Assistant",
+                theme.bg_panel,
+                theme.border_subtle,
+                theme.text_secondary,
+            ),
+            ChatMessageRole::System => (
+                "System",
+                theme.bg_app,
+                theme.border_subtle,
+                theme.text_muted,
+            ),
+            ChatMessageRole::Error => (
+                "Error",
+                theme.diff_del_bg,
+                theme.status_error,
+                theme.diff_del_text,
+            ),
+        };
+
+        let thoughts_expanded = self.expanded_thoughts.contains(&msg_id);
+        let has_thoughts = !msg.thoughts.trim().is_empty();
+        let thoughts_len = msg.thoughts.len();
+        let view_thoughts = view.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded_md()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(role_color)
+                            .child(role_label),
+                    )
+                    .child(if msg.is_streaming {
+                        div().child(tag(
+                            "Streaming…",
+                            theme.accent_soft,
+                            theme.text_primary,
+                            theme.accent,
+                        ))
+                    } else if let Some(reason) = &msg.stop_reason {
+                        if reason != "end_turn" {
+                            div().child(tag(
+                                reason.clone(),
+                                theme.bg_elevated,
+                                theme.text_muted,
+                                theme.border_subtle,
+                            ))
+                        } else {
+                            div()
+                        }
+                    } else {
+                        div()
+                    }),
+            )
+            .when(has_thoughts, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .rounded_sm()
+                        .bg(theme.bg_app)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("thought-toggle-{msg_id}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .on_click(move |_, _, cx| {
+                                    view_thoughts.update(cx, |this, cx| {
+                                        if !this.expanded_thoughts.remove(&msg_id) {
+                                            this.expanded_thoughts.insert(msg_id);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(format!(
+                                            "{} Thinking ({thoughts_len} chars)",
+                                            if thoughts_expanded { "▾" } else { "▸" }
+                                        )),
+                                ),
+                        )
+                        .when(thoughts_expanded, |inner| {
+                            inner.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_subtle)
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(theme.text_muted)
+                                    .child(msg.thoughts.clone()),
+                            )
+                        }),
+                )
+            })
+            .when(!msg.tool_calls.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(msg.tool_calls.iter().map(|tc| {
+                            let tool_key = format!("{msg_id}:{}", tc.id);
+                            let is_expanded = self.expanded_tools.contains(&tool_key);
+                            let has_detail = tc.detail.is_some();
+                            let view_tool = view.clone();
+
+                            let dot_color = match tc.status {
+                                ToolCallState::Pending => theme.status_idle,
+                                ToolCallState::InProgress => theme.status_attention,
+                                ToolCallState::Completed => theme.status_running,
+                                ToolCallState::Failed => theme.status_error,
+                            };
+
+                            div()
+                                .flex()
+                                .flex_col()
+                                .rounded_sm()
+                                .bg(theme.bg_app)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("tool-card-{tool_key}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .when(has_detail, |row| {
+                                            let key = tool_key.clone();
+                                            row.cursor_pointer()
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .on_click(move |_, _, cx| {
+                                                    view_tool.update(cx, |this, cx| {
+                                                        if !this.expanded_tools.remove(&key) {
+                                                            this.expanded_tools.insert(key.clone());
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_primary)
+                                                        .child(tc.title.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(!tc.kind.is_empty(), |r| {
+                                                    r.child(tag(
+                                                        tc.kind.clone(),
+                                                        theme.bg_elevated,
+                                                        theme.text_muted,
+                                                        theme.border_subtle,
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(if has_detail {
+                                                            format!(
+                                                                "{} {}",
+                                                                tc.status.label(),
+                                                                if is_expanded { "▾" } else { "▸" }
+                                                            )
+                                                        } else {
+                                                            tc.status.label().to_string()
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .when(is_expanded, |card| {
+                                    card.when_some(tc.detail.clone(), |inner, detail| {
+                                        inner.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(8.0))
+                                                .border_t_1()
+                                                .border_color(theme.border_subtle)
+                                                .bg(theme.bg_terminal)
+                                                .text_size(px(11.0))
+                                                .line_height(px(16.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(detail),
+                                        )
+                                    })
+                                })
+                        })),
+                )
+            })
+            .child(if msg.text.is_empty() && msg.is_streaming {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Waiting for agent response…")
+            } else if !msg.text.is_empty() {
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(if msg.role == ChatMessageRole::Error {
+                        theme.diff_del_text
+                    } else if msg.role == ChatMessageRole::System {
+                        theme.text_secondary
+                    } else {
+                        theme.text_primary
+                    })
+                    .child(msg.text)
+            } else {
+                div()
+            })
     }
 
     fn render_diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

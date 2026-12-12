@@ -5,22 +5,49 @@ pub use config_store::ConfigStore;
 pub use state_store::{StateStore, WorkspaceState};
 
 use async_trait::async_trait;
+use orchestrator_acp::{AcpEvent, AcpSessionHandle};
 use orchestrator_protocol::{
-    AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, CreateSessionRequest, HostClient,
-    HostId, HostInfo, PermissionMode, ProjectId, ProjectSummary, ProtocolError,
+    AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, CreateSessionRequest,
+    HostClient, HostId, HostInfo, PermissionMode, ProjectId, ProjectSummary, ProtocolError,
+    SessionEvent,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc};
+use uuid::Uuid;
+
+struct ActiveAcpSession {
+    handle: Arc<AcpSessionHandle>,
+    active_message_id: Arc<Mutex<Option<Uuid>>>,
+}
 
 /// Unified local host runtime embedded in both `orchestrator-app` and (in Phase 2)
 /// `orchestrator-daemon`.
 pub struct LocalHost {
     info: HostInfo,
+    runtime: Option<tokio::runtime::Runtime>,
     config_store: ConfigStore,
     state_store: StateStore,
     config: RwLock<AppConfig>,
     projects: RwLock<Vec<ProjectSummary>>,
-    sessions: RwLock<Vec<AgentSessionSummary>>,
+    sessions: Arc<RwLock<Vec<AgentSessionSummary>>>,
+    messages: Arc<RwLock<HashMap<AgentSessionId, Vec<ChatMessage>>>>,
+    active_acp: Arc<Mutex<HashMap<AgentSessionId, ActiveAcpSession>>>,
+    events_tx: broadcast::Sender<SessionEvent>,
+}
+
+impl Drop for LocalHost {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_acp.lock() {
+            for (_, active) in guard.drain() {
+                active.handle.shutdown();
+            }
+        }
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl LocalHost {
@@ -34,17 +61,26 @@ impl LocalHost {
             .unwrap_or_else(|| Path::new("."))
             .join("state.json");
 
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("orchestrator-host")
+            .build()
+            .expect("failed to build LocalHost Tokio runtime");
+
         let config_store = ConfigStore::new(config_path);
         let state_store = StateStore::new(state_path);
         let loaded_config = config_store.load_or_init().unwrap_or_default();
         let mut loaded_state = state_store.load_or_default();
 
-        // Reconcile stored sessions with on-disk worktrees on startup.
+        let mut initial_messages = HashMap::new();
         for session in &mut loaded_state.sessions {
+            session.status = AgentStatus::Idle;
             if let Ok(status) = orchestrator_git::worktree_status(&session.worktree_path) {
                 session.is_dirty = status.is_dirty;
                 session.changed_files = status.changed_files;
             }
+            initial_messages.insert(session.id, vec![Self::welcome_message_for(session)]);
         }
 
         let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
@@ -56,14 +92,36 @@ impl LocalHost {
             default_shell,
         };
 
+        let (events_tx, _) = broadcast::channel(512);
+
         Self {
             info,
+            runtime: Some(runtime),
             config_store,
             state_store,
             config: RwLock::new(loaded_config),
             projects: RwLock::new(loaded_state.projects),
-            sessions: RwLock::new(loaded_state.sessions),
+            sessions: Arc::new(RwLock::new(loaded_state.sessions)),
+            messages: Arc::new(RwLock::new(initial_messages)),
+            active_acp: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
         }
+    }
+
+    fn welcome_message_for(session: &AgentSessionSummary) -> ChatMessage {
+        ChatMessage::system(format!(
+            "Worktree ready at `{}` on branch `{}` (base: `{}`, harness: {}). Send a prompt below to start an ACP session.",
+            session.worktree_path.display(),
+            session.branch,
+            session.base_branch,
+            session.harness_name
+        ))
+    }
+
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.runtime
+            .as_ref()
+            .expect("LocalHost runtime is active until Drop")
     }
 
     pub fn info(&self) -> &HostInfo {
@@ -93,6 +151,36 @@ impl LocalHost {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    pub fn messages_snapshot(&self, session_id: AgentSessionId) -> Vec<ChatMessage> {
+        self.messages
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Returns an `async_channel::Receiver` bridged from the host's Tokio broadcast
+    /// stream so UI executors (like GPUI's `gpui_scheduler`) can await live events
+    /// with zero polling.
+    pub fn subscribe_events(&self) -> async_channel::Receiver<SessionEvent> {
+        let mut rx = self.events_tx.subscribe();
+        let (tx, out_rx) = async_channel::unbounded();
+        self.rt().spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        out_rx
     }
 
     pub fn save_config_sync(&self, config: AppConfig) -> Result<(), ProtocolError> {
@@ -153,7 +241,6 @@ impl LocalHost {
     }
 
     pub fn remove_project_sync(&self, project_id: ProjectId) -> Result<(), ProtocolError> {
-        // Remove any associated agent worktrees first so nothing is left orphaned.
         let sessions_to_delete: Vec<AgentSessionId> = self
             .sessions_snapshot()
             .into_iter()
@@ -239,6 +326,10 @@ impl LocalHost {
             changed_files: 0,
         };
 
+        if let Ok(mut msgs) = self.messages.write() {
+            msgs.insert(session.id, vec![Self::welcome_message_for(&session)]);
+        }
+
         let mut sessions = self
             .sessions
             .write()
@@ -255,6 +346,13 @@ impl LocalHost {
         session_id: AgentSessionId,
         delete_branch: bool,
     ) -> Result<(), ProtocolError> {
+        // Shut down any live ACP harness subprocess inside this worktree first.
+        if let Ok(mut guard) = self.active_acp.lock()
+            && let Some(active) = guard.remove(&session_id)
+        {
+            active.handle.shutdown();
+        }
+
         let session = self
             .sessions_snapshot()
             .into_iter()
@@ -274,6 +372,10 @@ impl LocalHost {
                 branch_arg,
             )
             .map_err(|err| ProtocolError::Git(err.to_string()))?;
+        }
+
+        if let Ok(mut msgs) = self.messages.write() {
+            msgs.remove(&session_id);
         }
 
         let mut sessions = self
@@ -306,6 +408,309 @@ impl LocalHost {
             }
         }
         Ok(sessions.clone())
+    }
+
+    /// Sends a user prompt to the agent's ACP harness (lazily spawning the
+    /// configured harness subprocess inside the agent's worktree on first turn).
+    pub fn send_prompt_sync(
+        &self,
+        session_id: AgentSessionId,
+        prompt: String,
+    ) -> Result<(), ProtocolError> {
+        let trimmed = prompt.trim().to_string();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        if session.status == AgentStatus::Running {
+            return Err(ProtocolError::Acp(
+                "A turn is already in progress for this agent.".to_string(),
+            ));
+        }
+
+        let config = self.config_snapshot();
+        let harness = config
+            .harnesses
+            .iter()
+            .find(|h| h.id == session.harness_id)
+            .or_else(|| config.default_harness())
+            .cloned()
+            .ok_or_else(|| {
+                ProtocolError::InvalidConfig("no ACP harness configured".to_string())
+            })?;
+
+        let (handle, active_msg_slot) = self.ensure_acp_session(&session, &harness)?;
+
+        let user_msg = ChatMessage::user(trimmed.clone());
+        let assistant_msg = ChatMessage::assistant_streaming();
+        let assistant_msg_id = assistant_msg.id;
+
+        if let Ok(mut msgs) = self.messages.write() {
+            let list = msgs.entry(session_id).or_default();
+            list.push(user_msg.clone());
+            list.push(assistant_msg.clone());
+        }
+
+        if let Ok(mut slot) = active_msg_slot.lock() {
+            *slot = Some(assistant_msg_id);
+        }
+
+        Self::update_session_status(&self.sessions, &self.events_tx, session_id, AgentStatus::Running);
+        let _ = self.events_tx.send(SessionEvent::MessageAdded {
+            session_id,
+            message: user_msg,
+        });
+        let _ = self.events_tx.send(SessionEvent::MessageAdded {
+            session_id,
+            message: assistant_msg,
+        });
+
+        handle
+            .send_prompt(trimmed)
+            .map_err(|err| ProtocolError::Acp(err.to_string()))?;
+
+        Ok(())
+    }
+
+    pub fn cancel_turn_sync(&self, session_id: AgentSessionId) -> Result<(), ProtocolError> {
+        let handle = self
+            .active_acp
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).map(|a| a.handle.clone()));
+
+        if let Some(handle) = handle {
+            handle
+                .cancel_turn()
+                .map_err(|err| ProtocolError::Acp(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_acp_session(
+        &self,
+        session: &AgentSessionSummary,
+        harness: &orchestrator_protocol::HarnessConfig,
+    ) -> Result<(Arc<AcpSessionHandle>, Arc<Mutex<Option<Uuid>>>), ProtocolError> {
+        let mut guard = self
+            .active_acp
+            .lock()
+            .map_err(|_| ProtocolError::Internal("active_acp lock poisoned".to_string()))?;
+
+        if let Some(existing) = guard.get(&session.id) {
+            return Ok((existing.handle.clone(), existing.active_message_id.clone()));
+        }
+
+        let (acp_tx, mut acp_rx) = mpsc::unbounded_channel::<AcpEvent>();
+        let handle = {
+            let _enter = self.rt().enter();
+            Arc::new(
+                AcpSessionHandle::spawn(harness, session.worktree_path.clone(), acp_tx)
+                    .map_err(|err| ProtocolError::Acp(err.to_string()))?,
+            )
+        };
+
+        let active_message_id = Arc::new(Mutex::new(None::<Uuid>));
+        guard.insert(
+            session.id,
+            ActiveAcpSession {
+                handle: handle.clone(),
+                active_message_id: active_message_id.clone(),
+            },
+        );
+        drop(guard);
+
+        let session_id = session.id;
+        let worktree_path = session.worktree_path.clone();
+        let sessions_ref = self.sessions.clone();
+        let messages_ref = self.messages.clone();
+        let active_acp_ref = self.active_acp.clone();
+        let events_tx = self.events_tx.clone();
+        let msg_slot = active_message_id.clone();
+
+        self.rt().spawn(async move {
+            while let Some(ev) = acp_rx.recv().await {
+                match ev {
+                    AcpEvent::Initialized {
+                        acp_session_id,
+                        agent_name,
+                    } => {
+                        let label = agent_name.unwrap_or_else(|| "ACP agent".to_string());
+                        let sys_msg = ChatMessage::system(format!(
+                            "Connected to {label} (ACP session `{acp_session_id}`)."
+                        ));
+                        if let Ok(mut msgs) = messages_ref.write() {
+                            let list = msgs.entry(session_id).or_default();
+                            // Insert before any currently streaming assistant message so ordering stays clean.
+                            let insert_pos = list
+                                .iter()
+                                .rposition(|m| m.role == orchestrator_protocol::ChatMessageRole::System)
+                                .map(|idx| idx + 1)
+                                .unwrap_or(0);
+                            list.insert(insert_pos, sys_msg.clone());
+                        }
+                        let _ = events_tx.send(SessionEvent::MessageAdded {
+                            session_id,
+                            message: sys_msg,
+                        });
+                    }
+                    AcpEvent::TextDelta(delta) => {
+                        let Some(msg_id) = msg_slot.lock().ok().and_then(|g| *g) else {
+                            continue;
+                        };
+                        if let Ok(mut msgs) = messages_ref.write()
+                            && let Some(list) = msgs.get_mut(&session_id)
+                            && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
+                        {
+                            msg.text.push_str(&delta);
+                        }
+                        let _ = events_tx.send(SessionEvent::AssistantTextDelta {
+                            session_id,
+                            message_id: msg_id,
+                            delta,
+                        });
+                    }
+                    AcpEvent::ThoughtDelta(delta) => {
+                        let Some(msg_id) = msg_slot.lock().ok().and_then(|g| *g) else {
+                            continue;
+                        };
+                        if let Ok(mut msgs) = messages_ref.write()
+                            && let Some(list) = msgs.get_mut(&session_id)
+                            && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
+                        {
+                            msg.thoughts.push_str(&delta);
+                        }
+                        let _ = events_tx.send(SessionEvent::AssistantThoughtDelta {
+                            session_id,
+                            message_id: msg_id,
+                            delta,
+                        });
+                    }
+                    AcpEvent::ToolCallUpserted(tc) => {
+                        let Some(msg_id) = msg_slot.lock().ok().and_then(|g| *g) else {
+                            continue;
+                        };
+                        if let Ok(mut msgs) = messages_ref.write()
+                            && let Some(list) = msgs.get_mut(&session_id)
+                            && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
+                        {
+                            msg.upsert_tool_call(tc.clone());
+                        }
+                        let _ = events_tx.send(SessionEvent::ToolCallUpserted {
+                            session_id,
+                            message_id: msg_id,
+                            tool_call: tc,
+                        });
+                    }
+                    AcpEvent::TurnCompleted { stop_reason } => {
+                        if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
+                            if let Ok(mut msgs) = messages_ref.write()
+                                && let Some(list) = msgs.get_mut(&session_id)
+                                && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
+                            {
+                                msg.is_streaming = false;
+                                msg.stop_reason = Some(stop_reason.clone());
+                            }
+                            let _ = events_tx.send(SessionEvent::TurnCompleted {
+                                session_id,
+                                message_id: msg_id,
+                                stop_reason,
+                            });
+                        }
+                        Self::update_session_status(
+                            &sessions_ref,
+                            &events_tx,
+                            session_id,
+                            AgentStatus::Idle,
+                        );
+                        if let Ok(wt_status) = orchestrator_git::worktree_status(&worktree_path) {
+                            if let Ok(mut guard) = sessions_ref.write()
+                                && let Some(s) = guard.iter_mut().find(|s| s.id == session_id)
+                            {
+                                s.is_dirty = wt_status.is_dirty;
+                                s.changed_files = wt_status.changed_files;
+                            }
+                            let _ = events_tx.send(SessionEvent::SessionUpdated {
+                                session_id,
+                                is_dirty: wt_status.is_dirty,
+                                changed_files: wt_status.changed_files,
+                            });
+                        }
+                    }
+                    AcpEvent::Error(err_msg) => {
+                        if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
+                            if let Ok(mut msgs) = messages_ref.write()
+                                && let Some(list) = msgs.get_mut(&session_id)
+                                && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
+                            {
+                                msg.is_streaming = false;
+                                msg.stop_reason = Some("error".to_string());
+                            }
+                        }
+                        let error_chat = ChatMessage::error(err_msg.clone());
+                        if let Ok(mut msgs) = messages_ref.write() {
+                            msgs.entry(session_id).or_default().push(error_chat.clone());
+                        }
+                        let _ = events_tx.send(SessionEvent::MessageAdded {
+                            session_id,
+                            message: error_chat,
+                        });
+                        let _ = events_tx.send(SessionEvent::Error {
+                            session_id,
+                            message: err_msg,
+                        });
+                        Self::update_session_status(
+                            &sessions_ref,
+                            &events_tx,
+                            session_id,
+                            AgentStatus::Error,
+                        );
+                    }
+                    AcpEvent::Disconnected => {
+                        if let Ok(mut guard) = active_acp_ref.lock() {
+                            guard.remove(&session_id);
+                        }
+                        if let Some(msg_id) = msg_slot.lock().ok().and_then(|mut g| g.take()) {
+                            if let Ok(mut msgs) = messages_ref.write()
+                                && let Some(list) = msgs.get_mut(&session_id)
+                                && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
+                            {
+                                msg.is_streaming = false;
+                            }
+                            Self::update_session_status(
+                                &sessions_ref,
+                                &events_tx,
+                                session_id,
+                                AgentStatus::Idle,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok((handle, active_message_id))
+    }
+
+    fn update_session_status(
+        sessions: &Arc<RwLock<Vec<AgentSessionSummary>>>,
+        events_tx: &broadcast::Sender<SessionEvent>,
+        session_id: AgentSessionId,
+        status: AgentStatus,
+    ) {
+        if let Ok(mut guard) = sessions.write()
+            && let Some(session) = guard.iter_mut().find(|s| s.id == session_id)
+        {
+            session.status = status;
+        }
+        let _ = events_tx.send(SessionEvent::StatusChanged { session_id, status });
     }
 }
 
@@ -398,6 +803,25 @@ impl HostClient for LocalHost {
         self.persist_state()?;
         Ok(())
     }
+
+    async fn list_messages(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<ChatMessage>, ProtocolError> {
+        Ok(self.messages_snapshot(session_id))
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: AgentSessionId,
+        prompt: String,
+    ) -> Result<(), ProtocolError> {
+        self.send_prompt_sync(session_id, prompt)
+    }
+
+    async fn cancel_turn(&self, session_id: AgentSessionId) -> Result<(), ProtocolError> {
+        self.cancel_turn_sync(session_id)
+    }
 }
 
 #[cfg(test)]
@@ -462,18 +886,15 @@ mod tests {
         assert!(s1.worktree_path.exists());
         assert_eq!(s1.permission_mode, PermissionMode::Plan);
 
-        // Reloading host restores projects and sessions from state.json.
         let reloaded = LocalHost::with_config_path(cfg_path.clone());
         assert_eq!(reloaded.list_projects().await.unwrap().len(), 1);
         assert_eq!(reloaded.list_sessions().await.unwrap().len(), 1);
 
-        // Dirty file in worktree is detected on refresh.
         std::fs::write(s1.worktree_path.join("hello.txt"), "world").unwrap();
         let refreshed = reloaded.refresh_worktree_statuses().await.unwrap();
         assert!(refreshed[0].is_dirty);
         assert_eq!(refreshed[0].changed_files, 1);
 
-        // Delete session cleans up directory and branch.
         reloaded.delete_session(s1.id, true).await.unwrap();
         assert!(!s1.worktree_path.exists());
         assert!(reloaded.list_sessions().await.unwrap().is_empty());

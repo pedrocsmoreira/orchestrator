@@ -1,5 +1,7 @@
+pub mod chat;
 pub mod config;
 
+pub use chat::{ChatMessage, ChatMessageRole, SessionEvent, ToolCallItem, ToolCallState};
 pub use config::{
     AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
     WorktreeConfig,
@@ -167,6 +169,9 @@ pub enum ProtocolError {
     #[error("git error: {0}")]
     Git(String),
 
+    #[error("ACP harness error: {0}")]
+    Acp(String),
+
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
@@ -210,4 +215,14 @@ pub trait HostClient: Send + Sync {
         session_id: AgentSessionId,
         mode: PermissionMode,
     ) -> Result<(), ProtocolError>;
+    async fn list_messages(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<ChatMessage>, ProtocolError>;
+    async fn send_prompt(
+        &self,
+        session_id: AgentSessionId,
+        prompt: String,
+    ) -> Result<(), ProtocolError>;
+    async fn cancel_turn(&self, session_id: AgentSessionId) -> Result<(), ProtocolError>;
 }

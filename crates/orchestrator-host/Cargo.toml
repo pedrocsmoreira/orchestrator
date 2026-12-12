@@ -5,13 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-channel.workspace = true
 async-trait.workspace = true
 dirs.workspace = true
+orchestrator-acp.workspace = true
 orchestrator-git.workspace = true
 orchestrator-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true

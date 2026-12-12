@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/orchestrator-protocol",
     "crates/orchestrator-git",
+    "crates/orchestrator-acp",
     "crates/orchestrator-host",
     "crates/orchestrator-app",
 ]
@@ -13,19 +14,24 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+agent-client-protocol = { version = "5.9.0", features = ["process"] }
+async-channel = "2.5.0"
+async-process = "2.6.0"
 async-trait = "0.1"
 dirs = "6.0.0"
+futures = "0.3"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "2.0.1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 toml = "0.8.23"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 orchestrator-protocol = { path = "crates/orchestrator-protocol" }
 orchestrator-git = { path = "crates/orchestrator-git" }
+orchestrator-acp = { path = "crates/orchestrator-acp" }
 orchestrator-host = { path = "crates/orchestrator-host" }

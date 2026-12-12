@@ -13,3 +13,4 @@ orchestrator-host.workspace = true
 orchestrator-protocol.workspace = true
 shlex.workspace = true
 unicode-segmentation.workspace = true
+uuid.workspace = true
