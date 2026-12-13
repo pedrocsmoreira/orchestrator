@@ -40,6 +40,8 @@ pub enum PaletteAction {
         label: String,
     },
     OpenSettings,
+    CheckForUpdates,
+    RestartToUpdate,
     RerunOnboarding,
     RefreshWorktrees,
 }

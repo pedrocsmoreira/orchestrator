@@ -3,7 +3,7 @@ use crate::command_palette::{
 };
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL, ICON_MENU, ICON_SEND,
-    ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL,
+    ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL, ICON_UPDATE,
 };
 use crate::launchers;
 use crate::modals::{
@@ -12,7 +12,7 @@ use crate::modals::{
 };
 use crate::notifications::send_native_notification;
 use crate::onboarding::{OnboardingEvent, OnboardingWizard};
-use crate::settings::{SettingsEvent, SettingsView};
+use crate::settings::{SettingsEvent, SettingsTab, SettingsView};
 use crate::terminal_view::TerminalView;
 use crate::theme::{
     DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, HEADER_HEIGHT, SIDEBAR_DEFAULT_WIDTH,
@@ -26,7 +26,7 @@ use crate::ui::{
 use gpui::{
     Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollEvent, ScrollHandle, SharedString, Window, actions, div, prelude::*, px, rgb, svg,
+    ScrollEvent, ScrollHandle, SharedString, Window, actions, div, prelude::*, px, rgb, rgba, svg,
 };
 use std::time::Duration;
 use orchestrator_host::LocalHost;
@@ -34,7 +34,7 @@ use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
     DiffBundle, DiffLineKind, FileChangeStatus, HostInfo, PendingPermission, PermissionMode,
     ProjectId, ProjectSummary, SessionConfigCategory, SessionEvent, SessionSelectOption,
-    TerminalId, TerminalSummary, ToolCallState, TurnCheckpoint,
+    TerminalId, TerminalSummary, ToolCallState, TurnCheckpoint, UpdateStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -95,6 +95,10 @@ enum ActiveModal {
     DeleteSession(Entity<DeleteSessionModal>),
     RenameSession(Entity<RenameSessionModal>),
     CommandPalette(Entity<CommandPalette>),
+    ConfirmUpdateRestart {
+        version: String,
+        active_count: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +159,9 @@ pub struct OrchestratorShell {
 
     active_resize: Option<ResizeState>,
     notice: Option<NoticeBanner>,
+    update_status: UpdateStatus,
+    auto_download_on_available: bool,
+    boot_auto_restart_pending: bool,
 }
 
 impl OrchestratorShell {
@@ -230,7 +237,25 @@ impl OrchestratorShell {
         })
         .detach();
 
+        // Subscribe to live application update status events from LocalHost.
+        let update_rx = host.subscribe_update_status();
+        cx.spawn(async move |this, cx| {
+            while let Ok(status) = update_rx.recv().await {
+                let updated = cx.update(|cx| {
+                    this.update(cx, |shell, cx| {
+                        shell.handle_update_status(status, cx);
+                    })
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let initial_update_status = host.update_status_snapshot();
         let needs_onboarding = !config.onboarding_completed;
+        let auto_update_enabled = config.updates.auto_update;
 
         let mut shell = Self {
             host,
@@ -273,6 +298,9 @@ impl OrchestratorShell {
             active_terminal_for_session: HashMap::new(),
             active_resize: None,
             notice: None,
+            update_status: initial_update_status,
+            auto_download_on_available: auto_update_enabled,
+            boot_auto_restart_pending: auto_update_enabled,
         };
 
         if needs_onboarding {
@@ -281,6 +309,32 @@ impl OrchestratorShell {
             shell.ensure_terminal_for_session(sid, cx);
             let _ = shell.host.connect_session_sync(sid);
         }
+
+        // Always check for updates on app boot (non-blocking, silent if offline).
+        // When `updates.auto_update` is enabled, `handle_update_status` automatically
+        // downloads, verifies, and applies/restarts on boot if no agents are active.
+        let _ = shell.host.check_for_updates_async(true);
+
+        // Periodic 6-hour background re-check (stages quietly if auto-update is enabled,
+        // never force-restarting mid-session).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+                let keep_going = cx.update(|cx| {
+                    this.update(cx, |shell, _| {
+                        shell.boot_auto_restart_pending = false;
+                        shell.auto_download_on_available = shell.config.updates.auto_update;
+                        let _ = shell.host.check_for_updates_async(true);
+                    })
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         shell
     }
@@ -990,9 +1044,18 @@ impl OrchestratorShell {
     }
 
     fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_modal_on_tab(SettingsTab::Harnesses, window, cx);
+    }
+
+    fn open_settings_modal_on_tab(
+        &mut self,
+        initial_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let host = self.host.clone();
         let theme = self.theme;
-        let modal = cx.new(|cx| SettingsView::new(host, theme, cx));
+        let modal = cx.new(|cx| SettingsView::new_on_tab(host, theme, initial_tab, cx));
 
         cx.subscribe(&modal, |this, _, event: &SettingsEvent, cx| match event {
             SettingsEvent::Saved(new_config) => {
@@ -1012,6 +1075,10 @@ impl OrchestratorShell {
             SettingsEvent::RerunOnboarding => {
                 this.launch_onboarding_wizard(true, cx);
             }
+            SettingsEvent::RestartToUpdate => {
+                this.active_modal = None;
+                this.request_restart_to_update(cx);
+            }
             SettingsEvent::Closed => {
                 this.active_modal = None;
                 cx.notify();
@@ -1023,6 +1090,79 @@ impl OrchestratorShell {
         window.focus(&modal_focus, cx);
         self.active_modal = Some(ActiveModal::Settings(modal));
         cx.notify();
+    }
+
+    fn handle_update_status(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
+        self.update_status = status.clone();
+
+        match status {
+            UpdateStatus::Available { update } => {
+                if self.auto_download_on_available && self.config.updates.auto_update {
+                    self.auto_download_on_available = false;
+                    let _ = self.host.download_update_async(update);
+                }
+            }
+            UpdateStatus::ReadyToRestart { .. } => {
+                let should_boot_restart = self.boot_auto_restart_pending
+                    && self.config.updates.auto_update
+                    && self.onboarding_wizard.is_none()
+                    && !self.host.has_active_agents()
+                    && self.host.update_install_target().can_self_replace();
+                self.boot_auto_restart_pending = false;
+
+                if should_boot_restart {
+                    self.perform_restart_to_update(cx);
+                    return;
+                }
+            }
+            UpdateStatus::UpToDate { .. }
+            | UpdateStatus::Idle
+            | UpdateStatus::FallbackRequired { .. }
+            | UpdateStatus::Error { .. } => {
+                self.auto_download_on_available = false;
+                self.boot_auto_restart_pending = false;
+            }
+            UpdateStatus::Checking
+            | UpdateStatus::Downloading { .. }
+            | UpdateStatus::Verifying { .. } => {}
+        }
+
+        cx.notify();
+    }
+
+    fn request_restart_to_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateStatus::ReadyToRestart { update, .. } = &self.update_status else {
+            return;
+        };
+
+        let active_count = self
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.status, AgentStatus::Running | AgentStatus::AwaitingPermission))
+            .count();
+
+        if active_count > 0 {
+            self.active_modal = Some(ActiveModal::ConfirmUpdateRestart {
+                version: update.version.clone(),
+                active_count,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.perform_restart_to_update(cx);
+    }
+
+    fn perform_restart_to_update(&mut self, cx: &mut Context<Self>) {
+        match self.host.apply_staged_update_sync() {
+            Ok(()) => {
+                cx.quit();
+            }
+            Err(err) => {
+                self.active_modal = None;
+                self.set_error_notice(err.to_string(), cx);
+            }
+        }
     }
 
     fn open_add_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1379,11 +1519,32 @@ impl OrchestratorShell {
             action: PaletteAction::RefreshWorktrees,
         });
         cmds.push(PaletteCommand {
+            id: "app-check-updates".to_string(),
+            category: "App",
+            title: "Check for Updates".to_string(),
+            subtitle: Some("Check GitHub Releases for a newer version of Orchestrator".to_string()),
+            shortcut: None,
+            action: PaletteAction::CheckForUpdates,
+        });
+        if let UpdateStatus::ReadyToRestart { update, .. } = &self.update_status {
+            cmds.push(PaletteCommand {
+                id: "app-restart-update".to_string(),
+                category: "App",
+                title: format!("Restart to Update (v{})", update.version),
+                subtitle: Some(
+                    "Atomically replace Orchestrator.app and relaunch into the verified update"
+                        .to_string(),
+                ),
+                shortcut: None,
+                action: PaletteAction::RestartToUpdate,
+            });
+        }
+        cmds.push(PaletteCommand {
             id: "app-settings".to_string(),
             category: "App",
             title: "Open Settings".to_string(),
             subtitle: Some(
-                "Configure ACP harnesses, worktrees, tools, and notifications".to_string(),
+                "Configure ACP harnesses, worktrees, tools, notifications, and updates".to_string(),
             ),
             shortcut: Some("⌘,"),
             action: PaletteAction::OpenSettings,
@@ -1480,6 +1641,19 @@ impl OrchestratorShell {
                 self.set_info_notice(format!("Switched {option_name} to {label}."), cx);
             }
             PaletteAction::OpenSettings => self.open_settings_modal(window, cx),
+            PaletteAction::CheckForUpdates => {
+                self.auto_download_on_available = false;
+                self.boot_auto_restart_pending = false;
+                let _ = self.host.check_for_updates_async(false);
+                self.open_settings_modal_on_tab(SettingsTab::Updates, window, cx);
+            }
+            PaletteAction::RestartToUpdate => {
+                if self.host.update_install_target().is_dev_build() {
+                    self.open_settings_modal_on_tab(SettingsTab::Updates, window, cx);
+                } else {
+                    self.request_restart_to_update(cx);
+                }
+            }
             PaletteAction::RerunOnboarding => self.launch_onboarding_wizard(true, cx),
             PaletteAction::RefreshWorktrees => self.refresh_worktrees(cx),
         }
@@ -1798,6 +1972,9 @@ impl OrchestratorShell {
                             },
                         ))
                     })
+                    .when_some(self.render_header_update_indicator(cx), |el, badge| {
+                        el.child(badge)
+                    })
                     .child(icon_button(
                         "settings-btn",
                         ICON_SETTINGS,
@@ -1810,6 +1987,355 @@ impl OrchestratorShell {
                             });
                         },
                     )),
+            )
+    }
+
+    fn render_header_update_indicator(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = self.theme;
+        let view = cx.entity();
+        let is_dev_build = self.host.update_install_target().is_dev_build();
+
+        match &self.update_status {
+            UpdateStatus::Available { update } => {
+                let tooltip = SharedString::from(format!(
+                    "Update Available: v{} — Click to review",
+                    update.version
+                ));
+                Some(
+                    div()
+                        .id("header-update-available-btn")
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .active(|s| s.opacity(0.85))
+                        .tooltip(move |_window, cx| {
+                            let text = tooltip.clone();
+                            cx.new(move |_| HeaderTooltipView { text, theme }).into()
+                        })
+                        .child(svg().path(ICON_UPDATE).size(px(15.0)).text_color(theme.accent))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        )
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_settings_modal_on_tab(SettingsTab::Updates, window, cx);
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::Downloading { update, .. } => {
+                let label = match self.update_status.download_percent() {
+                    Some(pct) => format!("v{} • {pct}%", update.version),
+                    None => format!("v{}…", update.version),
+                };
+                let tooltip = SharedString::from(format!("Downloading update v{}…", update.version));
+                Some(
+                    div()
+                        .id("header-update-downloading-btn")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .tooltip(move |_window, cx| {
+                            let text = tooltip.clone();
+                            cx.new(move |_| HeaderTooltipView { text, theme }).into()
+                        })
+                        .child(
+                            svg()
+                                .path(ICON_UPDATE)
+                                .size(px(13.0))
+                                .text_color(theme.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(label),
+                        )
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_settings_modal_on_tab(SettingsTab::Updates, window, cx);
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::Verifying { update } => {
+                let tooltip = SharedString::from(format!(
+                    "Verifying SHA-256 & Ed25519 signature for v{}…",
+                    update.version
+                ));
+                Some(
+                    div()
+                        .id("header-update-verifying-btn")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .tooltip(move |_window, cx| {
+                            let text = tooltip.clone();
+                            cx.new(move |_| HeaderTooltipView { text, theme }).into()
+                        })
+                        .child(
+                            svg()
+                                .path(ICON_UPDATE)
+                                .size(px(13.0))
+                                .text_color(theme.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child("Verifying…"),
+                        )
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_settings_modal_on_tab(SettingsTab::Updates, window, cx);
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::ReadyToRestart { update, .. } => {
+                let label = if is_dev_build {
+                    format!("v{} Staged", update.version)
+                } else {
+                    format!("Restart to Update (v{})", update.version)
+                };
+                let tooltip = SharedString::from(if is_dev_build {
+                    format!(
+                        "Update v{} verified & staged (dev build — click to inspect)",
+                        update.version
+                    )
+                } else {
+                    format!("Update v{} ready — Click to restart and apply", update.version)
+                });
+                Some(
+                    div()
+                        .id("header-update-ready-btn")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded_md()
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .cursor_pointer()
+                        .hover(move |s| s.opacity(0.9))
+                        .tooltip(move |_window, cx| {
+                            let text = tooltip.clone();
+                            cx.new(move |_| HeaderTooltipView { text, theme }).into()
+                        })
+                        .child(
+                            svg()
+                                .path(ICON_UPDATE)
+                                .size(px(13.0))
+                                .text_color(theme.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .child(label),
+                        )
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                if is_dev_build {
+                                    this.open_settings_modal_on_tab(
+                                        SettingsTab::Updates,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.request_restart_to_update(cx);
+                                }
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::FallbackRequired { update, .. } => {
+                let tooltip = SharedString::from(format!(
+                    "Update v{} Available (Manual Install) — Click for details",
+                    update.version
+                ));
+                Some(
+                    div()
+                        .id("header-update-fallback-btn")
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .tooltip(move |_window, cx| {
+                            let text = tooltip.clone();
+                            cx.new(move |_| HeaderTooltipView { text, theme }).into()
+                        })
+                        .child(
+                            svg()
+                                .path(ICON_UPDATE)
+                                .size(px(15.0))
+                                .text_color(theme.status_attention),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(theme.status_attention),
+                        )
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_settings_modal_on_tab(SettingsTab::Updates, window, cx);
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::Idle
+            | UpdateStatus::Checking
+            | UpdateStatus::UpToDate { .. }
+            | UpdateStatus::Error { .. } => None,
+        }
+    }
+
+    fn render_confirm_update_restart_modal(
+        &self,
+        version: String,
+        active_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let view_backdrop = cx.entity();
+        let view_cancel = cx.entity();
+        let view_confirm = cx.entity();
+        let plural = if active_count == 1 {
+            "session is"
+        } else {
+            "sessions are"
+        };
+
+        div()
+            .id("confirm-update-restart-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                view_backdrop.update(cx, |this, cx| {
+                    this.active_modal = None;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .id("confirm-update-restart-card")
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .w(px(460.0))
+                    .p(px(20.0))
+                    .rounded_lg()
+                    .bg(theme.bg_app)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child(format!("Restart to Update to v{version}?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_secondary)
+                            .child(format!(
+                                "{active_count} active agent {plural} currently running or awaiting permission approval. Restarting now will stop in-flight agent turns before applying the update."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(4.0))
+                            .child(button(
+                                "confirm-update-cancel-btn",
+                                "Cancel",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                &theme,
+                                move |_, cx| {
+                                    view_cancel.update(cx, |this, cx| {
+                                        this.active_modal = None;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "confirm-update-proceed-btn",
+                                "Restart & Update",
+                                ButtonVariant::Primary,
+                                ButtonSize::Md,
+                                &theme,
+                                move |_, cx| {
+                                    view_confirm.update(cx, |this, cx| {
+                                        this.active_modal = None;
+                                        this.perform_restart_to_update(cx);
+                                    });
+                                },
+                            )),
+                    ),
             )
     }
 
@@ -5185,8 +5711,33 @@ impl Render for OrchestratorShell {
                 ActiveModal::DeleteSession(view) => el.child(view),
                 ActiveModal::RenameSession(view) => el.child(view),
                 ActiveModal::CommandPalette(view) => el.child(view),
+                ActiveModal::ConfirmUpdateRestart {
+                    version,
+                    active_count,
+                } => el.child(self.render_confirm_update_restart_modal(version, active_count, cx)),
             })
             .into_any_element()
+    }
+}
+
+struct HeaderTooltipView {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for HeaderTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded_md()
+            .bg(self.theme.bg_elevated)
+            .border_1()
+            .border_color(self.theme.border_default)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(self.theme.text_primary)
+            .child(self.text.clone())
     }
 }
 

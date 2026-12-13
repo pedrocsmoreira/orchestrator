@@ -1,39 +1,45 @@
 use crate::theme::Theme;
-use crate::ui::{ButtonSize, ButtonVariant, TextInput, TextInputEvent, button, tag};
-use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    SharedString, Window, div, prelude::*, px, rgba,
+use crate::ui::{
+    ButtonSize, ButtonVariant, TextInput, TextInputEvent, button, render_markdown, tag,
 };
-use orchestrator_host::LocalHost;
+use gpui::{
+    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    MouseButton, SharedString, Window, div, prelude::*, px, rgba,
+};
+use orchestrator_host::{InstallTarget, LocalHost};
 use orchestrator_protocol::{
-    AppConfig, DetectedEnvironment, HarnessConfig, HarnessTestResult, IdePreset, PermissionMode,
-    TerminalPreset,
+    AppConfig, CURRENT_PLATFORM, DetectedEnvironment, HarnessConfig, HarnessTestResult, IdePreset,
+    PermissionMode, TerminalPreset, UpdateInfo, UpdateStatus, display_version,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     Saved(AppConfig),
     RerunOnboarding,
+    RestartToUpdate,
     Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
+pub enum SettingsTab {
     Harnesses,
     Worktrees,
     ExternalTools,
     Defaults,
+    Updates,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 5] = [
         SettingsTab::Harnesses,
         SettingsTab::Worktrees,
         SettingsTab::ExternalTools,
         SettingsTab::Defaults,
+        SettingsTab::Updates,
     ];
 
     fn label(self) -> &'static str {
@@ -42,6 +48,7 @@ impl SettingsTab {
             SettingsTab::Worktrees => "Worktrees",
             SettingsTab::ExternalTools => "External Tools",
             SettingsTab::Defaults => "Defaults",
+            SettingsTab::Updates => "Updates",
         }
     }
 }
@@ -89,14 +96,27 @@ pub struct SettingsView {
     ide_custom_input: Entity<TextInput>,
     terminal_custom_input: Entity<TextInput>,
     shell_override_input: Entity<TextInput>,
+
+    // Updates state
+    update_status: UpdateStatus,
+    install_target: InstallTarget,
+    copied_notes_block: Option<String>,
+    copied_notes_nonce: u64,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(host: Arc<LocalHost>, theme: Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new_on_tab(
+        host: Arc<LocalHost>,
+        theme: Theme,
+        initial_tab: SettingsTab,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let draft = host.config_snapshot();
         let detected_env = host.detect_environment_sync();
+        let update_status = host.update_status_snapshot();
+        let install_target = host.update_install_target();
         let selected_harness_idx = draft
             .harnesses
             .iter()
@@ -286,11 +306,27 @@ impl SettingsView {
         })
         .detach();
 
+        let update_rx = host.subscribe_update_status();
+        cx.spawn(async move |this, cx| {
+            while let Ok(status) = update_rx.recv().await {
+                let res = cx.update(|cx| {
+                    this.update(cx, |view, cx| {
+                        view.update_status = status;
+                        cx.notify();
+                    })
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             host,
             theme,
             focus_handle: cx.focus_handle(),
-            active_tab: SettingsTab::Harnesses,
+            active_tab: initial_tab,
             draft,
             detected_env,
             selected_harness_idx,
@@ -309,6 +345,10 @@ impl SettingsView {
             ide_custom_input,
             terminal_custom_input,
             shell_override_input,
+            update_status,
+            install_target,
+            copied_notes_block: None,
+            copied_notes_nonce: 0,
         }
     }
 
@@ -1366,6 +1406,642 @@ impl SettingsView {
                     ),
             )
     }
+
+    fn trigger_check_for_updates(&mut self, cx: &mut Context<Self>) {
+        let _ = self.host.check_for_updates_async(false);
+        cx.notify();
+    }
+
+    fn trigger_download_update(&mut self, update: UpdateInfo, cx: &mut Context<Self>) {
+        let _ = self.host.download_update_async(update);
+        cx.notify();
+    }
+
+    fn copy_notes_block(&mut self, key: String, code: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.copied_notes_nonce = self.copied_notes_nonce.wrapping_add(1);
+        let nonce = self.copied_notes_nonce;
+        self.copied_notes_block = Some(key);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = cx.update(|cx| {
+                this.update(cx, |view, cx| {
+                    if view.copied_notes_nonce == nonce {
+                        view.copied_notes_block = None;
+                        cx.notify();
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn render_release_notes_card(
+        &self,
+        update: &UpdateInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let view_copy = cx.entity();
+        let copied_key = self.copied_notes_block.clone();
+        let notes_text = if update.notes.trim().is_empty() {
+            "No release notes were attached to this release.".to_string()
+        } else {
+            update.notes.clone()
+        };
+        let pub_date_short = update
+            .pub_date
+            .split('T')
+            .next()
+            .unwrap_or(&update.pub_date)
+            .to_string();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(format!("What's New in v{}", update.version)),
+                    )
+                    .when(!pub_date_short.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(pub_date_short),
+                        )
+                    }),
+            )
+            .child(render_markdown(
+                format!("update-notes-{}", update.version),
+                &notes_text,
+                copied_key,
+                theme,
+                move |key, code, _, cx| {
+                    view_copy.update(cx, |this, cx| {
+                        this.copy_notes_block(key, code, cx);
+                    });
+                },
+            ))
+    }
+
+    fn render_updates_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let auto_update = self.draft.updates.auto_update;
+        let is_checking = matches!(self.update_status, UpdateStatus::Checking);
+        let version_label = format!("{} ({})", display_version(), CURRENT_PLATFORM);
+        let is_dev_build = self.install_target.is_dev_build();
+
+        let view_check = cx.entity();
+        let view_toggle = cx.entity();
+
+        let status_section = match &self.update_status {
+            UpdateStatus::Idle => div()
+                .p(px(12.0))
+                .rounded_md()
+                .bg(theme.bg_panel)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child("Click Check for Updates to check GitHub Releases for a newer version.")
+                .into_any_element(),
+
+            UpdateStatus::Checking => div()
+                .p(px(12.0))
+                .rounded_md()
+                .bg(theme.bg_panel)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child("Checking GitHub Releases for updates…")
+                .into_any_element(),
+
+            UpdateStatus::UpToDate { current_version } => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .p(px(12.0))
+                .rounded_md()
+                .bg(theme.bg_panel)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.diff_add_text)
+                        .child(format!("You're up to date (v{current_version}).")),
+                )
+                .child(tag(
+                    "Latest",
+                    theme.diff_add_bg,
+                    theme.diff_add_text,
+                    theme.status_running,
+                ))
+                .into_any_element(),
+
+            UpdateStatus::Available { update } => {
+                let update_for_dl = update.clone();
+                let view_dl = cx.entity();
+                let dmg_url = update.asset.dmg_url.clone();
+                let view_dmg = cx.entity();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .p(px(12.0))
+                            .rounded_md()
+                            .bg(theme.bg_panel)
+                            .border_1()
+                            .border_color(theme.accent)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text_primary)
+                                            .child(format!("Update v{} Available", update.version)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Signed with Ed25519 and verified before installing."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when_some(dmg_url, |el, url| {
+                                        el.child(button(
+                                            "update-open-dmg-btn",
+                                            "Download DMG",
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            &theme,
+                                            move |_, cx| {
+                                                view_dmg.update(cx, |this, cx| {
+                                                    if let Err(err) =
+                                                        this.host.open_fallback_download_sync(&url)
+                                                    {
+                                                        this.validation_error =
+                                                            Some(err.to_string().into());
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .child(button(
+                                        "update-download-now-btn",
+                                        "Update Now",
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Sm,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_dl.update(cx, |this, cx| {
+                                                this.trigger_download_update(
+                                                    update_for_dl.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(self.render_release_notes_card(update, cx))
+                    .into_any_element()
+            }
+
+            UpdateStatus::Downloading {
+                update,
+                bytes_downloaded,
+                total_bytes,
+            } => {
+                let pct = self.update_status.download_percent().unwrap_or(0);
+                let progress_label = match total_bytes {
+                    Some(total) if *total > 0 => format!(
+                        "{} / {} • {pct}%",
+                        format_bytes(*bytes_downloaded),
+                        format_bytes(*total)
+                    ),
+                    _ => format!("{} downloaded…", format_bytes(*bytes_downloaded)),
+                };
+                let bar_fraction = if total_bytes.is_some_and(|t| t > 0) {
+                    (pct as f32 / 100.0).clamp(0.02, 1.0)
+                } else {
+                    0.35
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(12.0))
+                            .rounded_md()
+                            .bg(theme.bg_panel)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child(format!("Downloading v{}…", update.version)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(progress_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.bg_elevated)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(bar_fraction))
+                                            .rounded_full()
+                                            .bg(theme.accent),
+                                    ),
+                            ),
+                    )
+                    .child(self.render_release_notes_card(update, cx))
+                    .into_any_element()
+            }
+
+            UpdateStatus::Verifying { update } => div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .p(px(12.0))
+                        .rounded_md()
+                        .bg(theme.bg_panel)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .text_size(px(12.0))
+                        .text_color(theme.text_primary)
+                        .child(format!(
+                            "Verifying SHA-256 checksum & Ed25519 signature for v{}…",
+                            update.version
+                        )),
+                )
+                .child(self.render_release_notes_card(update, cx))
+                .into_any_element(),
+
+            UpdateStatus::ReadyToRestart {
+                update,
+                staged_path,
+            } => {
+                let view_restart = cx.entity();
+                let staged_display = staged_path.display().to_string();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .p(px(12.0))
+                            .rounded_md()
+                            .bg(theme.bg_panel)
+                            .border_1()
+                            .border_color(theme.status_running)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.diff_add_text)
+                                            .child(format!(
+                                                "Update v{} Verified & Ready",
+                                                update.version
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(if is_dev_build {
+                                                format!(
+                                                    "Dev build detected (cargo run) — verified bundle staged at {staged_display}. In-place replacement is disabled for dev builds."
+                                                )
+                                            } else {
+                                                "Orchestrator will atomically replace the app bundle and relaunch cleanly.".to_string()
+                                            }),
+                                    ),
+                            )
+                            .when(!is_dev_build, |el| {
+                                el.child(button(
+                                    "update-restart-btn",
+                                    "Restart to Update",
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Sm,
+                                    &theme,
+                                    move |_, cx| {
+                                        view_restart.update(cx, |_, cx| {
+                                            cx.emit(SettingsEvent::RestartToUpdate);
+                                        });
+                                    },
+                                ))
+                            }),
+                    )
+                    .child(self.render_release_notes_card(update, cx))
+                    .into_any_element()
+            }
+
+            UpdateStatus::FallbackRequired {
+                update,
+                reason,
+                fallback_url,
+            } => {
+                let url = fallback_url.clone();
+                let view_open = cx.entity();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .p(px(12.0))
+                            .rounded_md()
+                            .bg(theme.bg_panel)
+                            .border_1()
+                            .border_color(theme.status_attention)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.status_attention)
+                                            .child(format!(
+                                                "Manual Install Required for v{}",
+                                                update.version
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(reason.clone()),
+                                    ),
+                            )
+                            .child(button(
+                                "update-fallback-dmg-btn",
+                                "Download DMG",
+                                ButtonVariant::Primary,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_open.update(cx, |this, cx| {
+                                        if let Err(err) = this.host.open_fallback_download_sync(&url)
+                                        {
+                                            this.validation_error = Some(err.to_string().into());
+                                            cx.notify();
+                                        }
+                                    });
+                                },
+                            )),
+                    )
+                    .child(self.render_release_notes_card(update, cx))
+                    .into_any_element()
+            }
+
+            UpdateStatus::Error { message } => {
+                let view_retry = cx.entity();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.diff_del_text)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.diff_del_text)
+                                    .child("Update check failed"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(message.clone()),
+                            ),
+                    )
+                    .child(button(
+                        "update-retry-btn",
+                        "Retry",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_retry.update(cx, |this, cx| {
+                                this.trigger_check_for_updates(cx);
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child("Updates"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Signed updates served directly from GitHub Releases."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("CURRENT VERSION"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .child(version_label),
+                            ),
+                    )
+                    .child(button(
+                        "check-updates-btn",
+                        if is_checking {
+                            "Checking…"
+                        } else {
+                            "Check for Updates"
+                        },
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_check.update(cx, |this, cx| {
+                                if !matches!(this.update_status, UpdateStatus::Checking) {
+                                    this.trigger_check_for_updates(cx);
+                                }
+                            });
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Automatic Updates"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Always checks on boot. When enabled, Orchestrator automatically downloads and applies updates when idle. When disabled, an update icon appears in the top-right bar."),
+                            ),
+                    )
+                    .child(button(
+                        "toggle-auto-update-btn",
+                        if auto_update { "Enabled" } else { "Disabled" },
+                        if auto_update {
+                            ButtonVariant::Active
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_toggle.update(cx, |this, cx| {
+                                this.draft.updates.auto_update = !this.draft.updates.auto_update;
+                                this.mark_dirty(cx);
+                            });
+                        },
+                    )),
+            )
+            .child(status_section)
+    }
 }
 
 impl Focusable for SettingsView {
@@ -1477,12 +2153,17 @@ impl Render for SettingsView {
                                     .border_color(theme.border_subtle)
                                     .children(SettingsTab::ALL.into_iter().map(|tab| {
                                         let is_active = tab == self.active_tab;
+                                        let show_update_dot = tab == SettingsTab::Updates
+                                            && self.update_status.update_info().is_some();
                                         let view = cx.entity();
                                         div()
                                             .id(SharedString::from(format!(
                                                 "settings-tab-{}",
                                                 tab.label()
                                             )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
                                             .px(px(10.0))
                                             .py(px(8.0))
                                             .rounded_md()
@@ -1507,6 +2188,14 @@ impl Render for SettingsView {
                                                 }
                                             })
                                             .child(tab.label())
+                                            .when(show_update_dot, |el| {
+                                                el.child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(theme.accent),
+                                                )
+                                            })
                                             .on_click(move |_, _, cx| {
                                                 view.update(cx, |this, cx| {
                                                     this.active_tab = tab;
@@ -1534,6 +2223,9 @@ impl Render for SettingsView {
                                         }
                                         SettingsTab::Defaults => {
                                             self.render_defaults_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Updates => {
+                                            self.render_updates_tab(cx).into_any_element()
                                         }
                                     }),
                             ),
@@ -1606,6 +2298,23 @@ fn parse_args(input: &str) -> Vec<String> {
         .split_whitespace()
         .map(|s| s.to_string())
         .collect()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn format_env_map(env: &BTreeMap<String, String>) -> String {

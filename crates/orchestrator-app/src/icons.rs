@@ -8,6 +8,7 @@ pub const ICON_EXTERNAL_TERMINAL: &str = "icons/external-terminal.svg";
 pub const ICON_DIFF: &str = "icons/diff.svg";
 pub const ICON_TERMINAL_PANEL: &str = "icons/terminal-panel.svg";
 pub const ICON_SETTINGS: &str = "icons/settings.svg";
+pub const ICON_UPDATE: &str = "icons/update.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_SEND: &str = "icons/send.svg";
 pub const ICON_STOP: &str = "icons/stop.svg";
@@ -23,6 +24,8 @@ const DIFF_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" 
 const TERMINAL_PANEL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/></svg>"##;
 
 const SETTINGS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"##;
+
+const UPDATE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8"/><path d="m8 12 4 4 4-4"/></svg>"##;
 
 const CHEVRON_DOWN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
 
@@ -42,6 +45,7 @@ impl AssetSource for Icons {
             ICON_DIFF => Some(DIFF_SVG),
             ICON_TERMINAL_PANEL => Some(TERMINAL_PANEL_SVG),
             ICON_SETTINGS => Some(SETTINGS_SVG),
+            ICON_UPDATE => Some(UPDATE_SVG),
             ICON_CHEVRON_DOWN => Some(CHEVRON_DOWN_SVG),
             ICON_SEND => Some(SEND_SVG),
             ICON_STOP => Some(STOP_SVG),
@@ -58,6 +62,7 @@ impl AssetSource for Icons {
             ICON_DIFF.into(),
             ICON_TERMINAL_PANEL.into(),
             ICON_SETTINGS.into(),
+            ICON_UPDATE.into(),
             ICON_CHEVRON_DOWN.into(),
             ICON_SEND.into(),
             ICON_STOP.into(),
