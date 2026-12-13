@@ -2,6 +2,7 @@ pub mod chat;
 pub mod config;
 pub mod diff;
 pub mod env;
+pub mod update;
 
 pub use chat::{
     ChatMessage, ChatMessageRole, PendingPermission, PermissionChoice, SessionConfigCategory,
@@ -9,12 +10,16 @@ pub use chat::{
 };
 pub use config::{
     AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
-    WorktreeConfig,
+    UpdatesConfig, WorktreeConfig,
 };
 pub use diff::{
     DiffBundle, DiffFile, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, TurnCheckpoint,
 };
 pub use env::{DetectedEnvironment, DetectedHarness, DetectedTool, HarnessTestResult};
+pub use update::{
+    APP_VERSION, CURRENT_PLATFORM, IS_DEV_BUILD, PlatformAsset, UpdateInfo, UpdateManifest,
+    UpdateStatus, display_version,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

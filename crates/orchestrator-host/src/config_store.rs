@@ -116,6 +116,7 @@ mod tests {
         updated.external_tools.terminal_preset = TerminalPreset::Ghostty;
         updated.external_tools.shell_override = Some("/opt/homebrew/bin/fish".to_string());
         updated.worktrees.branch_prefix = "feat/".to_string();
+        updated.updates.auto_update = false;
 
         let mut env = BTreeMap::new();
         env.insert("RUST_LOG".to_string(), "info".to_string());

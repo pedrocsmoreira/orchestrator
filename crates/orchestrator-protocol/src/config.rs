@@ -182,6 +182,19 @@ pub struct DefaultsConfig {
     pub permission_mode: PermissionMode,
 }
 
+/// Application automatic update preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { auto_update: true }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -202,6 +215,8 @@ pub struct AppConfig {
     pub external_tools: ExternalToolsConfig,
     #[serde(default)]
     pub defaults: DefaultsConfig,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
 }
 
 impl Default for AppConfig {
@@ -215,6 +230,7 @@ impl Default for AppConfig {
             worktrees: WorktreeConfig::default(),
             external_tools: ExternalToolsConfig::default(),
             defaults: DefaultsConfig::default(),
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -293,6 +309,7 @@ mod tests {
         assert!(cfg.validate().is_ok());
         assert!(!cfg.onboarding_completed);
         assert!(cfg.notifications_enabled);
+        assert!(cfg.updates.auto_update);
         let harness = cfg.default_harness().expect("default harness should exist");
         assert_eq!(harness.id, "antigravity-cli");
         assert_eq!(harness.command, "agy");

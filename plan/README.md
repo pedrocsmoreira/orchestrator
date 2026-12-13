@@ -39,8 +39,11 @@ Development is split into **4 Phases**, and each phase is broken down into small
 6. **Step 2.6:** Command Palette (`⌘K`), Session Renaming & Native Notifications
 7. **Step 2.7:** Standard ACP Model & Effort Selection
 
-### [Phase 3: Automatic Updates](./03-auto-updates.md) *(Analysis / Design)*
-- GitHub-backed update manifest (`latest.json`), cryptographic verification, in-app update settings, and seamless macOS/Linux self-update flow.
+### [Phase 3: Automatic Updates](./03-auto-updates.md) *(Planned)*
+1. **Step 3.1:** Version Stamping, Update Config & `crates/orchestrator-updater` Core
+2. **Step 3.2:** Streaming Downloader, Staging & Atomic macOS `.app` Swap Helper
+3. **Step 3.3:** Boot-Time Auto-Update Flow, Top-Right Update Icon, Settings Tab & `⌘K`
+4. **Step 3.4:** CI/CD `.app.tar.gz` Packaging, Ed25519 Signing & `latest.json` Publishing
 
 ### [Phase 4: Daemon, Remote Connections & Linux](./04-remote-and-linux.md) *(Planned)*
 1. **Step 4.1:** Unified Host WebSocket Server & Remote Client (Localhost Loopback Test)

@@ -5,6 +5,7 @@ members = [
     "crates/orchestrator-git",
     "crates/orchestrator-acp",
     "crates/orchestrator-pty",
+    "crates/orchestrator-updater",
     "crates/orchestrator-host",
     "crates/orchestrator-app",
 ]
@@ -21,14 +22,20 @@ anyhow = "1"
 async-channel = "2.5.0"
 async-process = "2.6.0"
 async-trait = "0.1"
+base64 = "0.22"
 dirs = "6.0.0"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures = "0.3"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+hex = "0.4"
 portable-pty = "0.9.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 shlex = "2.0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
