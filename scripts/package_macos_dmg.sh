@@ -59,7 +59,18 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Standard macOS drag-and-drop Applications link inside the DMG.
+# Ad-hoc sign the bundle on Apple Silicon so bundle layout & executable signature stay consistent.
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
+# 1. Package clean .app.tar.gz auto-update archive (before adding /Applications symlink).
+TARBALL_NAME="Orchestrator-v${VERSION}-macos-${ARCH}.app.tar.gz"
+TARBALL_PATH="${OUTPUT_DIR}/${TARBALL_NAME}"
+rm -f "$TARBALL_PATH"
+COPYFILE_DISABLE=1 tar -C "$STAGING_DIR" -czf "$TARBALL_PATH" Orchestrator.app
+
+# 2. Add standard macOS drag-and-drop Applications link and package the .dmg installer.
 ln -s /Applications "$STAGING_DIR/Applications"
 
 DMG_NAME="Orchestrator-v${VERSION}-macos-${ARCH}.dmg"
@@ -75,8 +86,9 @@ hdiutil create \
 
 (
   cd "$OUTPUT_DIR"
-  shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt
+  shasum -a 256 "$DMG_NAME" "$TARBALL_NAME" > SHA256SUMS.txt
 )
 
+echo "Packaged: $TARBALL_PATH"
 echo "Packaged: $DMG_PATH"
 cat "${OUTPUT_DIR}/SHA256SUMS.txt"

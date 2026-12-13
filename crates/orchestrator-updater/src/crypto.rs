@@ -9,9 +9,9 @@ use std::path::Path;
 
 /// Production Ed25519 public key (standard base64 of the 32-byte verifying key).
 ///
-/// Populated in Step 3.4 once the release keypair is generated and the matching
-/// private key is configured in GitHub Actions secret `UPDATER_SIGNING_KEY`.
-pub const PRODUCTION_PUBLIC_KEY_BASE64: &str = "";
+/// Paired with the private key stored exclusively in GitHub Actions secret
+/// `UPDATER_SIGNING_KEY`. Regenerate both via `updater-sign keygen` if rotating keys.
+pub const PRODUCTION_PUBLIC_KEY_BASE64: &str = "F4Re5uQ0SXZr/oo4D5AoSWrSmiAzRJiDkioIFPhcYF4=";
 
 /// Generates a fresh Ed25519 keypair, returning `(secret_key_base64, public_key_base64)`.
 pub fn generate_keypair() -> (String, String) {
@@ -196,5 +196,10 @@ mod tests {
 
         let err = verify_bytes(payload, &sha, &sig, "").unwrap_err();
         assert!(matches!(err, UpdaterError::InvalidPublicKey(_)));
+    }
+
+    #[test]
+    fn embedded_production_public_key_is_valid_ed25519() {
+        assert!(parse_verifying_key(PRODUCTION_PUBLIC_KEY_BASE64).is_ok());
     }
 }

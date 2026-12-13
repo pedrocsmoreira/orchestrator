@@ -1,6 +1,7 @@
 use orchestrator_protocol::{PlatformAsset, UpdateManifest};
 use orchestrator_updater::{
-    generate_keypair, public_key_from_secret_b64, sign_file, verify_file,
+    PRODUCTION_PUBLIC_KEY_BASE64, generate_keypair, public_key_from_secret_b64, sign_file,
+    verify_file,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -38,8 +39,8 @@ Commands:
            --output <latest.json> [--key <secret-b64>]
       Sign an archive and write (or merge into) a latest.json manifest.
 
-  verify --file <archive-path> --manifest <latest.json> --platform <target> --pubkey <public-b64>
-      Verify an archive against latest.json and an Ed25519 public key."
+  verify --file <archive-path> --manifest <latest.json> --platform <target> (--pubkey <public-b64> | --embedded)
+      Verify an archive against latest.json and an Ed25519 public key (or the compiled-in production key)."
 }
 
 fn run() -> Result<(), String> {
@@ -178,7 +179,11 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let file = PathBuf::from(require_flag(&flags, "--file")?);
     let manifest_path = PathBuf::from(require_flag(&flags, "--manifest")?);
     let platform = require_flag(&flags, "--platform")?;
-    let pubkey = require_flag(&flags, "--pubkey")?;
+    let pubkey = if flags.contains_key("--embedded") {
+        PRODUCTION_PUBLIC_KEY_BASE64
+    } else {
+        require_flag(&flags, "--pubkey")?
+    };
 
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read manifest '{}': {e}", manifest_path.display()))?;
@@ -223,7 +228,7 @@ fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
         if !arg.starts_with("--") {
             return Err(format!("unexpected positional argument: '{arg}'"));
         }
-        if arg == "--json" {
+        if arg == "--json" || arg == "--embedded" {
             map.insert(arg.clone(), "true".to_string());
             i += 1;
             continue;
