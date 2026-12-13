@@ -10,7 +10,10 @@ path = "src/bin/updater_sign.rs"
 
 [dependencies]
 base64.workspace = true
+dirs.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 orchestrator-protocol.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -19,6 +22,7 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

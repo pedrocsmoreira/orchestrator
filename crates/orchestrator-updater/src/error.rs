@@ -32,6 +32,15 @@ pub enum UpdaterError {
     #[error("Ed25519 signature verification failed")]
     SignatureVerificationFailed,
 
+    #[error("invalid update archive: {0}")]
+    InvalidArchive(String),
+
+    #[error("cannot auto-replace current installation: {0}")]
+    UnsafeInstallTarget(String),
+
+    #[error("failed to swap application bundle: {0}")]
+    SwapFailed(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

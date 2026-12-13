@@ -418,3 +418,257 @@ async fn handles_unsupported_platform_http_errors_and_offline() {
     let err = client_offline.check_for_update().await.unwrap_err();
     assert!(matches!(err, UpdaterError::Network(_)));
 }
+
+fn build_sample_app_tar_gz(version: &str) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = tar::Builder::new(&mut encoder);
+        let plist = format!("<plist><string>{version}</string></plist>");
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(plist.len() as u64);
+        h1.set_mode(0o644);
+        h1.set_cksum();
+        builder
+            .append_data(
+                &mut h1,
+                "Orchestrator.app/Contents/Info.plist",
+                plist.as_bytes(),
+            )
+            .unwrap();
+
+        let bin = format!("#!/bin/sh\necho Orchestrator {version}\n");
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(bin.len() as u64);
+        h2.set_mode(0o755);
+        h2.set_cksum();
+        builder
+            .append_data(
+                &mut h2,
+                "Orchestrator.app/Contents/MacOS/orchestrator-app",
+                bin.as_bytes(),
+            )
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn streams_signed_app_tarball_emits_progress_verifies_and_stages_bundle() {
+    let (secret, public) = generate_keypair();
+    let tarball = build_sample_app_tar_gz("0.4.0");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let manifest = signed_manifest(
+        "0.4.0",
+        &format!("{base_url}/Orchestrator-v0.4.0-macos-arm64.app.tar.gz"),
+        &tarball,
+        &secret,
+        "macos-arm64",
+    );
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/latest.json".to_string(),
+        MockResponse::Ok {
+            content_type: "application/json",
+            body: serde_json::to_vec(&manifest).unwrap(),
+        },
+    );
+    routes.insert(
+        "/Orchestrator-v0.4.0-macos-arm64.app.tar.gz".to_string(),
+        MockResponse::Ok {
+            content_type: "application/gzip",
+            body: tarball.clone(),
+        },
+    );
+
+    let routes = Arc::new(routes);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(MockResponse::Ok { content_type, body }) = routes.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let mut full = header.into_bytes();
+                    full.extend_from_slice(body);
+                    let _ = stream.write_all(&full).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let client = UpdateClient::new(UpdaterConfig {
+        feed_url: format!("{base_url}/latest.json"),
+        public_key_b64: public,
+        current_version: "0.1.0".to_string(),
+        platform: "macos-arm64".to_string(),
+        request_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+
+    let CheckOutcome::UpdateAvailable(update) = client.check_for_update().await.unwrap() else {
+        panic!("expected update available");
+    };
+
+    let updates_root = std::env::temp_dir().join(format!(
+        "orchestrator-updater-stream-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&updates_root);
+
+    let mut progress_events = Vec::new();
+    let mut verifying_called = false;
+
+    let staged = client
+        .download_and_stage(
+            &update,
+            &updates_root,
+            |p| progress_events.push(p),
+            || verifying_called = true,
+        )
+        .await
+        .expect("download_and_stage should succeed");
+
+    assert!(verifying_called);
+    assert!(!progress_events.is_empty());
+    assert_eq!(
+        progress_events.last().unwrap().bytes_downloaded,
+        tarball.len() as u64
+    );
+    assert_eq!(
+        progress_events.last().unwrap().total_bytes,
+        Some(tarball.len() as u64)
+    );
+    assert!(staged.staged_app_path.join("Contents/Info.plist").is_file());
+    assert!(
+        std::fs::read_to_string(staged.staged_app_path.join("Contents/Info.plist"))
+            .unwrap()
+            .contains("0.4.0")
+    );
+
+    let _ = std::fs::remove_dir_all(&updates_root);
+}
+
+#[tokio::test]
+async fn deletes_tampered_tarball_immediately_on_verification_failure() {
+    let (secret, public) = generate_keypair();
+    let legit = build_sample_app_tar_gz("0.4.0");
+    let tampered = build_sample_app_tar_gz("0.4.0-evil");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let mut manifest = signed_manifest(
+        "0.4.0",
+        &format!("{base_url}/app.tar.gz"),
+        &legit,
+        &secret,
+        "macos-arm64",
+    );
+    // Attacker updates sha256 to match tampered bytes, but cannot forge Ed25519 signature.
+    manifest
+        .platforms
+        .get_mut("macos-arm64")
+        .unwrap()
+        .sha256 = sha256_hex(&tampered);
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/latest.json".to_string(),
+        MockResponse::Ok {
+            content_type: "application/json",
+            body: serde_json::to_vec(&manifest).unwrap(),
+        },
+    );
+    routes.insert(
+        "/app.tar.gz".to_string(),
+        MockResponse::Ok {
+            content_type: "application/gzip",
+            body: tampered,
+        },
+    );
+
+    let routes = Arc::new(routes);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(MockResponse::Ok { content_type, body }) = routes.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let mut full = header.into_bytes();
+                    full.extend_from_slice(body);
+                    let _ = stream.write_all(&full).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let client = UpdateClient::new(UpdaterConfig {
+        feed_url: format!("{base_url}/latest.json"),
+        public_key_b64: public,
+        current_version: "0.1.0".to_string(),
+        platform: "macos-arm64".to_string(),
+        request_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+
+    let CheckOutcome::UpdateAvailable(update) = client.check_for_update().await.unwrap() else {
+        panic!("expected update");
+    };
+
+    let updates_root = std::env::temp_dir().join(format!(
+        "orchestrator-updater-tamper-cleanup-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&updates_root);
+
+    let err = client
+        .download_and_stage(&update, &updates_root, |_| {}, || {})
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UpdaterError::SignatureVerificationFailed));
+
+    // Unverified archive must be deleted and no staged directory created.
+    assert!(!updates_root.join("0.4.0/archive.tar.gz").exists());
+    assert!(!updates_root.join("0.4.0/staged").exists());
+
+    let _ = std::fs::remove_dir_all(&updates_root);
+}

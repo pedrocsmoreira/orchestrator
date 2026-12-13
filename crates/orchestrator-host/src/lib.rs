@@ -2,10 +2,13 @@ pub mod config_store;
 pub mod db;
 pub mod env_detect;
 pub mod state_store;
+pub mod updater;
 
 pub use config_store::ConfigStore;
 pub use db::Database;
+pub use orchestrator_updater::InstallTarget;
 pub use state_store::{StateStore, WorkspaceState};
+pub use updater::UpdateManager;
 
 use async_trait::async_trait;
 use orchestrator_acp::{AcpEvent, AcpSessionHandle};
@@ -14,7 +17,7 @@ use orchestrator_protocol::{
     DetectedEnvironment, DiffBundle, HarnessConfig, HarnessTestResult, HostClient, HostId,
     HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary, ProtocolError,
     SessionConfigCategory, SessionEvent, SessionSelectOption, TerminalId, TerminalSummary,
-    TurnCheckpoint,
+    TurnCheckpoint, UpdateInfo, UpdateStatus,
 };
 use orchestrator_pty::{PtyEvent, PtySession};
 use std::collections::HashMap;
@@ -62,20 +65,12 @@ pub struct LocalHost {
     active_acp: Arc<Mutex<HashMap<AgentSessionId, ActiveAcpSession>>>,
     terminals: Arc<Mutex<HashMap<TerminalId, ActiveTerminal>>>,
     events_tx: broadcast::Sender<SessionEvent>,
+    updater: Arc<UpdateManager>,
 }
 
 impl Drop for LocalHost {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active_acp.lock() {
-            for (_, active) in guard.drain() {
-                active.handle.shutdown();
-            }
-        }
-        if let Ok(mut guard) = self.terminals.lock() {
-            for (_, active) in guard.drain() {
-                active.pty.kill();
-            }
-        }
+        self.shutdown_active_processes();
         if let Some(rt) = self.runtime.take() {
             rt.shutdown_background();
         }
@@ -158,6 +153,9 @@ impl LocalHost {
         };
 
         let (events_tx, _) = broadcast::channel(2048);
+        let updater = Arc::new(
+            UpdateManager::new().expect("failed to initialize LocalHost UpdateManager"),
+        );
 
         Self {
             info,
@@ -174,7 +172,100 @@ impl LocalHost {
             active_acp: Arc::new(Mutex::new(HashMap::new())),
             terminals: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
+            updater,
         }
+    }
+
+    /// Gracefully shuts down all live ACP subprocesses and embedded terminal PTYs.
+    pub fn shutdown_active_processes(&self) {
+        if let Ok(mut guard) = self.active_acp.lock() {
+            for (_, active) in guard.drain() {
+                active.handle.shutdown();
+            }
+        }
+        if let Ok(mut guard) = self.terminals.lock() {
+            for (_, active) in guard.drain() {
+                active.pty.kill();
+            }
+        }
+    }
+
+    /// Returns `true` if any agent session is currently running a turn or waiting for permission approval.
+    pub fn has_active_agents(&self) -> bool {
+        self.sessions_snapshot().iter().any(|s| {
+            matches!(
+                s.status,
+                AgentStatus::Running | AgentStatus::AwaitingPermission
+            )
+        })
+    }
+
+    pub fn update_status_snapshot(&self) -> UpdateStatus {
+        self.updater.status_snapshot()
+    }
+
+    pub fn update_install_target(&self) -> InstallTarget {
+        self.updater.install_target().clone()
+    }
+
+    /// Subscribes to live `UpdateStatus` changes bridged onto an `async_channel`
+    /// for zero-polling consumption by GPUI views.
+    pub fn subscribe_update_status(&self) -> async_channel::Receiver<UpdateStatus> {
+        let mut rx = self.updater.subscribe();
+        let (tx, out_rx) = async_channel::unbounded();
+        self.rt().spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(status) => {
+                        if tx.send(status).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        out_rx
+    }
+
+    pub fn check_for_updates_async(
+        &self,
+        silent_on_error: bool,
+    ) -> async_channel::Receiver<Result<UpdateStatus, ProtocolError>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let updater = Arc::clone(&self.updater);
+        self.rt().spawn(async move {
+            let res = updater.check_for_updates(silent_on_error).await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    pub fn download_update_async(
+        &self,
+        update: UpdateInfo,
+    ) -> async_channel::Receiver<Result<UpdateStatus, ProtocolError>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let updater = Arc::clone(&self.updater);
+        self.rt().spawn(async move {
+            let res = updater.download_update(update).await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Validates the staged update and install target, shuts down active ACP/PTY
+    /// child processes, and spawns the detached macOS atomic `.app` swap-and-relaunch helper.
+    pub fn apply_staged_update_sync(&self) -> Result<(), ProtocolError> {
+        // Verify readiness and target writability BEFORE terminating live child processes.
+        let _ = self.updater.ready_swap_paths()?;
+        self.shutdown_active_processes();
+        self.updater.spawn_staged_swap(true)
+    }
+
+    pub fn open_fallback_download_sync(&self, url: &str) -> Result<(), ProtocolError> {
+        self.updater.open_fallback_download(url)
     }
 
     fn welcome_message_for(session: &AgentSessionSummary) -> ChatMessage {

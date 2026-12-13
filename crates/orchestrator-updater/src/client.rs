@@ -1,8 +1,10 @@
 use crate::crypto::{PRODUCTION_PUBLIC_KEY_BASE64, verify_bytes};
+use crate::download::{DownloadProgress, StagedUpdate, download_verify_and_stage};
 use crate::error::UpdaterError;
 use orchestrator_protocol::{APP_VERSION, CURRENT_PLATFORM, UpdateInfo, UpdateManifest};
 use reqwest::redirect::Policy;
 use semver::Version;
+use std::path::Path;
 use std::time::Duration;
 
 /// Stable GitHub Releases CDN redirect URL for Orchestrator's update manifest.
@@ -230,6 +232,30 @@ impl UpdateClient {
         )?;
 
         Ok(bytes)
+    }
+
+    /// Streams the update archive to disk inside `updates_root`, verifies SHA-256 and
+    /// Ed25519 signature, and extracts & validates the macOS `.app` bundle.
+    pub async fn download_and_stage<F, V>(
+        &self,
+        update: &UpdateInfo,
+        updates_root: &Path,
+        on_progress: F,
+        on_verifying: V,
+    ) -> Result<StagedUpdate, UpdaterError>
+    where
+        F: FnMut(DownloadProgress),
+        V: FnMut(),
+    {
+        download_verify_and_stage(
+            &self.http,
+            update,
+            &self.config.public_key_b64,
+            updates_root,
+            on_progress,
+            on_verifying,
+        )
+        .await
     }
 }
 

@@ -25,7 +25,9 @@ async-trait = "0.1"
 base64 = "0.22"
 dirs = "6.0.0"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = "1"
 futures = "0.3"
+futures-util = "0.3"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 hex = "0.4"
@@ -37,6 +39,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 shlex = "2.0.1"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 toml = "0.8.23"
@@ -47,4 +50,5 @@ orchestrator-protocol = { path = "crates/orchestrator-protocol" }
 orchestrator-git = { path = "crates/orchestrator-git" }
 orchestrator-acp = { path = "crates/orchestrator-acp" }
 orchestrator-pty = { path = "crates/orchestrator-pty" }
+orchestrator-updater = { path = "crates/orchestrator-updater" }
 orchestrator-host = { path = "crates/orchestrator-host" }
