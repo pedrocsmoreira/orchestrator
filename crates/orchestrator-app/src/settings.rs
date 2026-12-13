@@ -1138,7 +1138,9 @@ impl SettingsView {
     fn render_defaults_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let active_mode = self.draft.defaults.permission_mode;
+        let notifications_enabled = self.draft.notifications_enabled;
         let config_path = self.host.config_path().display().to_string();
+        let view_notif = cx.entity();
         let view_rerun = cx.entity();
 
         div()
@@ -1245,6 +1247,58 @@ impl SettingsView {
                                     })
                             })),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Desktop Notifications"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Notify when an unfocused or background agent needs permission approval or finishes a turn."),
+                            ),
+                    )
+                    .child(button(
+                        "toggle-notifications-btn",
+                        if notifications_enabled {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        },
+                        if notifications_enabled {
+                            ButtonVariant::Active
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_notif.update(cx, |this, cx| {
+                                this.draft.notifications_enabled =
+                                    !this.draft.notifications_enabled;
+                                this.mark_dirty(cx);
+                            });
+                        },
+                    )),
             )
             .child(
                 div()

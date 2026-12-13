@@ -1,6 +1,8 @@
+mod command_palette;
 mod icons;
 mod launchers;
 mod modals;
+mod notifications;
 mod onboarding;
 mod settings;
 mod shell;
@@ -8,6 +10,7 @@ mod terminal_view;
 mod theme;
 mod ui;
 
+use crate::command_palette::bind_command_palette_keys;
 use crate::icons::Icons;
 use crate::shell::{OrchestratorShell, Quit, bind_shell_keys};
 use crate::terminal_view::bind_terminal_keys;
@@ -25,6 +28,7 @@ fn main() {
         bind_text_input_keys(cx);
         bind_text_area_keys(cx);
         bind_terminal_keys(cx);
+        bind_command_palette_keys(cx);
 
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _window_id| {

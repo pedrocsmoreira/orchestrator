@@ -400,6 +400,23 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_session_name(
+        &self,
+        session_id: AgentSessionId,
+        new_name: &str,
+    ) -> Result<(), ProtocolError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ProtocolError::Internal("SQLite lock poisoned".to_string()))?;
+        conn.execute(
+            "UPDATE sessions SET name = ?1 WHERE id = ?2",
+            params![new_name, session_id.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn upsert_message(
         &self,
         session_id: AgentSessionId,

@@ -598,6 +598,36 @@ impl LocalHost {
         Ok(())
     }
 
+    pub fn rename_session_sync(
+        &self,
+        session_id: AgentSessionId,
+        new_name: String,
+    ) -> Result<AgentSessionSummary, ProtocolError> {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::InvalidConfig(
+                "Agent session name cannot be empty.".to_string(),
+            ));
+        }
+
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| ProtocolError::Internal("sessions lock poisoned".to_string()))?;
+
+        let session = sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        session.name = trimmed.clone();
+        let updated = session.clone();
+        drop(sessions);
+
+        self.db.update_session_name(session_id, &trimmed)?;
+        Ok(updated)
+    }
+
     pub fn resolve_permission_sync(
         &self,
         session_id: AgentSessionId,
@@ -1485,6 +1515,14 @@ impl HostClient for LocalHost {
         self.create_session_sync(req)
     }
 
+    async fn rename_session(
+        &self,
+        session_id: AgentSessionId,
+        new_name: String,
+    ) -> Result<AgentSessionSummary, ProtocolError> {
+        self.rename_session_sync(session_id, new_name)
+    }
+
     async fn delete_session(
         &self,
         session_id: AgentSessionId,
@@ -1778,10 +1816,19 @@ mod tests {
             post_tree: "bbb222".to_string(),
         };
         host.db.upsert_turn_checkpoint(session.id, &cp).unwrap();
+
+        // Rename session and confirm it persists across SQLite reload.
+        let renamed = host
+            .rename_session(session.id, "Renamed Persistence Agent".to_string())
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "Renamed Persistence Agent");
         drop(host);
 
-        // Reload from SQLite and verify messages + checkpoints restored cleanly.
+        // Reload from SQLite and verify messages, renamed title, and checkpoints restored cleanly.
         let reloaded = LocalHost::with_config_path(cfg_path.clone());
+        let reloaded_sessions = reloaded.list_sessions().await.unwrap();
+        assert_eq!(reloaded_sessions[0].name, "Renamed Persistence Agent");
         let msgs = reloaded.list_messages(session.id).await.unwrap();
         let restored = msgs.iter().find(|m| m.id == rich_msg.id).expect("message restored");
         assert_eq!(restored.text, "Completed refactoring.");

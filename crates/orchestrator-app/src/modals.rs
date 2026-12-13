@@ -1045,3 +1045,213 @@ impl Render for DeleteSessionModal {
             )
     }
 }
+
+// ---------------------------------------------------------------------------
+// Rename Agent Session Modal
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum RenameSessionEvent {
+    Renamed(AgentSessionSummary),
+    Closed,
+}
+
+pub struct RenameSessionModal {
+    host: Arc<LocalHost>,
+    session: AgentSessionSummary,
+    theme: Theme,
+    focus_handle: FocusHandle,
+    name_input: Entity<TextInput>,
+    error: Option<SharedString>,
+}
+
+impl EventEmitter<RenameSessionEvent> for RenameSessionModal {}
+
+impl RenameSessionModal {
+    pub fn new(
+        host: Arc<LocalHost>,
+        session: AgentSessionSummary,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial = session.name.clone();
+        let name_input = cx.new(|cx| TextInput::with_value(initial, "Agent session name", theme, cx));
+
+        cx.subscribe(&name_input, |this, _, event: &TextInputEvent, cx| match event {
+            TextInputEvent::Change(_) => {
+                if this.error.take().is_some() {
+                    cx.notify();
+                }
+            }
+            TextInputEvent::Submit(_) => {
+                this.submit(cx);
+            }
+        })
+        .detach();
+
+        Self {
+            host,
+            session,
+            theme,
+            focus_handle: cx.focus_handle(),
+            name_input,
+            error: None,
+        }
+    }
+
+    pub fn initial_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.name_input.focus_handle(cx)
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let new_name = self.name_input.read(cx).value().trim().to_string();
+        if new_name.is_empty() {
+            self.error = Some("Please enter a non-empty name.".into());
+            cx.notify();
+            return;
+        }
+
+        match self.host.rename_session_sync(self.session.id, new_name) {
+            Ok(updated) => cx.emit(RenameSessionEvent::Renamed(updated)),
+            Err(err) => {
+                self.error = Some(err.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Focusable for RenameSessionModal {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for RenameSessionModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let view_backdrop = cx.entity();
+        let view_cancel = cx.entity();
+        let view_save = cx.entity();
+
+        div()
+            .id("rename-session-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                view_backdrop.update(cx, |_, cx| cx.emit(RenameSessionEvent::Closed));
+            })
+            .child(
+                div()
+                    .id("rename-session-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(460.0))
+                    .bg(theme.bg_app)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .bg(theme.bg_sidebar)
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Rename Agent Session"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Esc to close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(18.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Display Name"),
+                            )
+                            .child(self.name_input.clone())
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "Updates the display label in Orchestrator without changing Git branch `{}`.",
+                                        self.session.branch
+                                    )),
+                            )
+                            .when_some(self.error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded_md()
+                                        .bg(theme.diff_del_bg)
+                                        .border_1()
+                                        .border_color(theme.status_error)
+                                        .text_size(px(12.0))
+                                        .text_color(theme.diff_del_text)
+                                        .child(err),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .bg(theme.bg_sidebar)
+                            .border_t_1()
+                            .border_color(theme.border_subtle)
+                            .child(button(
+                                "cancel-rename-session-btn",
+                                "Cancel",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                &theme,
+                                move |_, cx| {
+                                    view_cancel.update(cx, |_, cx| {
+                                        cx.emit(RenameSessionEvent::Closed);
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "confirm-rename-session-btn",
+                                "Save Name",
+                                ButtonVariant::Primary,
+                                ButtonSize::Md,
+                                &theme,
+                                move |_, cx| {
+                                    view_save.update(cx, |this, cx| this.submit(cx));
+                                },
+                            )),
+                    ),
+            )
+    }
+}

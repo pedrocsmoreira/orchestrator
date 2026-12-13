@@ -234,6 +234,11 @@ pub trait HostClient: Send + Sync {
         &self,
         req: CreateSessionRequest,
     ) -> Result<AgentSessionSummary, ProtocolError>;
+    async fn rename_session(
+        &self,
+        session_id: AgentSessionId,
+        new_name: String,
+    ) -> Result<AgentSessionSummary, ProtocolError>;
     async fn delete_session(
         &self,
         session_id: AgentSessionId,

@@ -1,3 +1,6 @@
+use crate::command_palette::{
+    CommandPalette, CommandPaletteEvent, PaletteAction, PaletteCommand,
+};
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL, ICON_MENU, ICON_SEND,
     ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL,
@@ -5,8 +8,9 @@ use crate::icons::{
 use crate::launchers;
 use crate::modals::{
     AddProjectEvent, AddProjectModal, DeleteSessionEvent, DeleteSessionModal, NewAgentEvent,
-    NewAgentModal,
+    NewAgentModal, RenameSessionEvent, RenameSessionModal,
 };
+use crate::notifications::send_native_notification;
 use crate::onboarding::{OnboardingEvent, OnboardingWizard};
 use crate::settings::{SettingsEvent, SettingsView};
 use crate::terminal_view::TerminalView;
@@ -43,6 +47,7 @@ actions!(
         ToggleDiffPanel,
         ToggleTerminal,
         OpenSettings,
+        OpenCommandPalette,
         CloseModal,
         CloseWindow,
         Quit,
@@ -55,6 +60,7 @@ pub fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-d", ToggleDiffPanel, None),
         KeyBinding::new("cmd-j", ToggleTerminal, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-k", OpenCommandPalette, None),
         KeyBinding::new("escape", CloseModal, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -87,6 +93,8 @@ enum ActiveModal {
     AddProject(Entity<AddProjectModal>),
     NewAgent(Entity<NewAgentModal>),
     DeleteSession(Entity<DeleteSessionModal>),
+    RenameSession(Entity<RenameSessionModal>),
+    CommandPalette(Entity<CommandPalette>),
 }
 
 #[derive(Debug, Clone)]
@@ -392,16 +400,31 @@ impl OrchestratorShell {
                 message_id,
                 stop_reason,
             } => {
+                let mut preview = String::new();
                 if let Some(list) = self.messages.get_mut(&session_id)
                     && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
                 {
                     msg.is_streaming = false;
-                    msg.stop_reason = Some(stop_reason);
+                    msg.stop_reason = Some(stop_reason.clone());
+                    preview = msg.text.trim().to_string();
                 }
                 self.pending_permissions.remove(&session_id);
                 if self.active_session_id == Some(session_id) {
                     self.notice = None;
                     self.scroll_chat_to_bottom_if_sticky();
+                }
+                if stop_reason != "cancelled" && self.should_notify_for_session(session_id, cx) {
+                    let session_name = self.session_display_name(session_id);
+                    let body = if preview.is_empty() {
+                        "Agent finished its turn.".to_string()
+                    } else {
+                        truncate_notification_text(&preview, 120)
+                    };
+                    send_native_notification(
+                        "Orchestrator — Turn Complete".to_string(),
+                        Some(session_name),
+                        body,
+                    );
                 }
             }
             SessionEvent::TurnCheckpointRecorded {
@@ -425,9 +448,23 @@ impl OrchestratorShell {
             }
             SessionEvent::PermissionRequested { request } => {
                 let sid = request.session_id;
+                let perm_title = request.title.clone();
+                let perm_kind = request.kind.clone();
                 let list = self.pending_permissions.entry(sid).or_default();
-                if !list.iter().any(|p| p.request_id == request.request_id) {
+                let inserted = !list.iter().any(|p| p.request_id == request.request_id);
+                if inserted {
                     list.push(request);
+                }
+                if self.active_session_id == Some(sid) {
+                    self.scroll_chat_to_bottom_if_sticky();
+                }
+                if inserted && self.should_notify_for_session(sid, cx) {
+                    let session_name = self.session_display_name(sid);
+                    send_native_notification(
+                        "Orchestrator — Approval Needed".to_string(),
+                        Some(session_name),
+                        format!("{perm_title} ({perm_kind})"),
+                    );
                 }
             }
             SessionEvent::PermissionResolved {
@@ -512,6 +549,22 @@ impl OrchestratorShell {
     fn active_session(&self) -> Option<&AgentSessionSummary> {
         let id = self.active_session_id?;
         self.sessions.iter().find(|s| s.id == id)
+    }
+
+    fn session_display_name(&self, session_id: AgentSessionId) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Agent".to_string())
+    }
+
+    fn should_notify_for_session(&self, session_id: AgentSessionId, cx: &App) -> bool {
+        if !self.config.notifications_enabled {
+            return false;
+        }
+        let app_focused = cx.active_window().is_some();
+        !app_focused || self.active_session_id != Some(session_id)
     }
 
     fn set_info_notice(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -1026,6 +1079,275 @@ impl OrchestratorShell {
         cx.notify();
     }
 
+    fn open_rename_session_modal(
+        &mut self,
+        session: AgentSessionSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.host.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| RenameSessionModal::new(host, session, theme, cx));
+
+        cx.subscribe(
+            &modal,
+            |this, _, event: &RenameSessionEvent, cx| match event {
+                RenameSessionEvent::Renamed(updated) => {
+                    if let Some(existing) =
+                        this.sessions.iter_mut().find(|s| s.id == updated.id)
+                    {
+                        existing.name = updated.name.clone();
+                    }
+                    this.active_modal = None;
+                    this.set_info_notice(format!("Renamed agent to `{}`.", updated.name), cx);
+                }
+                RenameSessionEvent::Closed => {
+                    this.active_modal = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        let focus = modal.read(cx).initial_focus_handle(cx);
+        window.focus(&focus, cx);
+        self.active_modal = Some(ActiveModal::RenameSession(modal));
+        cx.notify();
+    }
+
+    fn build_palette_commands(&self) -> Vec<PaletteCommand> {
+        let mut cmds = Vec::new();
+        let has_active = self.active_session_id.is_some();
+
+        // Jump to Workspace Home
+        if has_active {
+            cmds.push(PaletteCommand {
+                id: "nav-home".to_string(),
+                category: "Navigate",
+                title: "Go to Workspace Home".to_string(),
+                subtitle: Some("View all repositories and agent worktrees".to_string()),
+                shortcut: None,
+                action: PaletteAction::GoHome,
+            });
+        }
+
+        // Jump to any agent worktree
+        for session in &self.sessions {
+            let repo_name = self
+                .projects
+                .iter()
+                .find(|p| p.id == session.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("repo");
+            let is_current = self.active_session_id == Some(session.id);
+            cmds.push(PaletteCommand {
+                id: format!("jump-session-{}", session.id),
+                category: "Agent",
+                title: if is_current {
+                    format!("{} (active)", session.name)
+                } else {
+                    session.name.clone()
+                },
+                subtitle: Some(format!(
+                    "{repo_name} • {} • {}",
+                    session.branch, session.harness_name
+                )),
+                shortcut: None,
+                action: PaletteAction::SwitchSession(session.id),
+            });
+        }
+
+        // Creation & management actions
+        cmds.push(PaletteCommand {
+            id: "act-new-agent".to_string(),
+            category: "Action",
+            title: "Create New Agent Worktree".to_string(),
+            subtitle: Some("Spin up an isolated Git worktree for a new agent".to_string()),
+            shortcut: None,
+            action: PaletteAction::NewAgent,
+        });
+        cmds.push(PaletteCommand {
+            id: "act-add-repo".to_string(),
+            category: "Action",
+            title: "Add Git Repository".to_string(),
+            subtitle: Some("Register a local Git repository".to_string()),
+            shortcut: None,
+            action: PaletteAction::AddRepository,
+        });
+
+        if has_active {
+            cmds.push(PaletteCommand {
+                id: "act-rename-agent".to_string(),
+                category: "Action",
+                title: "Rename Active Agent".to_string(),
+                subtitle: Some("Change the display name of the current agent session".to_string()),
+                shortcut: None,
+                action: PaletteAction::RenameActiveAgent,
+            });
+            cmds.push(PaletteCommand {
+                id: "act-open-ide".to_string(),
+                category: "Tools",
+                title: format!("Open in {}", self.config.external_tools.ide_preset.label()),
+                subtitle: Some("Launch your configured IDE in the active worktree".to_string()),
+                shortcut: None,
+                action: PaletteAction::OpenInIde,
+            });
+            cmds.push(PaletteCommand {
+                id: "act-open-ext-term".to_string(),
+                category: "Tools",
+                title: format!(
+                    "Open in External Terminal ({})",
+                    self.config.external_tools.terminal_preset.label()
+                ),
+                subtitle: Some("Open your external terminal inside the active worktree".to_string()),
+                shortcut: None,
+                action: PaletteAction::OpenInExternalTerminal,
+            });
+            for mode in PermissionMode::ALL {
+                cmds.push(PaletteCommand {
+                    id: format!("mode-{}", mode.label().to_lowercase()),
+                    category: "Mode",
+                    title: format!("Switch Permission Mode: {}", mode.label()),
+                    subtitle: Some(mode.description().to_string()),
+                    shortcut: None,
+                    action: PaletteAction::SetPermissionMode(mode),
+                });
+            }
+        }
+
+        // Panel toggles & app commands
+        cmds.push(PaletteCommand {
+            id: "view-sidebar".to_string(),
+            category: "View",
+            title: "Toggle Sidebar".to_string(),
+            subtitle: None,
+            shortcut: Some("⌘B"),
+            action: PaletteAction::ToggleSidebar,
+        });
+        if has_active {
+            cmds.push(PaletteCommand {
+                id: "view-diff".to_string(),
+                category: "View",
+                title: "Toggle Diff Review Panel".to_string(),
+                subtitle: None,
+                shortcut: Some("⌘⇧D"),
+                action: PaletteAction::ToggleDiffPanel,
+            });
+            cmds.push(PaletteCommand {
+                id: "view-terminal".to_string(),
+                category: "View",
+                title: "Toggle Embedded Terminal".to_string(),
+                subtitle: None,
+                shortcut: Some("⌘J"),
+                action: PaletteAction::ToggleTerminal,
+            });
+        }
+        cmds.push(PaletteCommand {
+            id: "app-refresh".to_string(),
+            category: "Action",
+            title: "Refresh Worktree Statuses".to_string(),
+            subtitle: Some("Re-check Git dirty status across all agent worktrees".to_string()),
+            shortcut: None,
+            action: PaletteAction::RefreshWorktrees,
+        });
+        cmds.push(PaletteCommand {
+            id: "app-settings".to_string(),
+            category: "App",
+            title: "Open Settings".to_string(),
+            subtitle: Some(
+                "Configure ACP harnesses, worktrees, tools, and notifications".to_string(),
+            ),
+            shortcut: Some("⌘,"),
+            action: PaletteAction::OpenSettings,
+        });
+        cmds.push(PaletteCommand {
+            id: "app-onboarding".to_string(),
+            category: "App",
+            title: "Re-run Setup Wizard".to_string(),
+            subtitle: Some("Walk through first-boot detection and ACP connection test".to_string()),
+            shortcut: None,
+            action: PaletteAction::RerunOnboarding,
+        });
+
+        cmds
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding_wizard.is_some() {
+            return;
+        }
+        let commands = self.build_palette_commands();
+        let theme = self.theme;
+        let palette = cx.new(|cx| CommandPalette::new(commands, theme, cx));
+
+        cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &CommandPaletteEvent, window, cx| match event {
+                CommandPaletteEvent::Execute(action) => {
+                    this.active_modal = None;
+                    this.execute_palette_action(action.clone(), window, cx);
+                }
+                CommandPaletteEvent::Closed => {
+                    this.active_modal = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        let focus = palette.read(cx).initial_focus_handle(cx);
+        window.focus(&focus, cx);
+        self.active_modal = Some(ActiveModal::CommandPalette(palette));
+        cx.notify();
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::GoHome => self.go_home(cx),
+            PaletteAction::SwitchSession(sid) => {
+                self.select_session(sid, cx);
+                let focus = self.composer.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            PaletteAction::NewAgent => self.open_new_agent_modal(None, window, cx),
+            PaletteAction::AddRepository => self.open_add_project_modal(window, cx),
+            PaletteAction::RenameActiveAgent => {
+                if let Some(session) = self.active_session().cloned() {
+                    self.open_rename_session_modal(session, window, cx);
+                }
+            }
+            PaletteAction::OpenInIde => self.launch_ide_for_active(cx),
+            PaletteAction::OpenInExternalTerminal => self.launch_external_terminal_for_active(cx),
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            PaletteAction::ToggleDiffPanel => {
+                self.diff_open = !self.diff_open;
+                cx.notify();
+            }
+            PaletteAction::ToggleTerminal => {
+                self.terminal_open = !self.terminal_open;
+                if self.terminal_open
+                    && let Some(sid) = self.active_session_id
+                {
+                    self.ensure_terminal_for_session(sid, cx);
+                }
+                cx.notify();
+            }
+            PaletteAction::SetPermissionMode(mode) => self.set_permission_mode(mode, cx),
+            PaletteAction::OpenSettings => self.open_settings_modal(window, cx),
+            PaletteAction::RerunOnboarding => self.launch_onboarding_wizard(true, cx),
+            PaletteAction::RefreshWorktrees => self.refresh_worktrees(cx),
+        }
+    }
+
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         cx.notify();
@@ -1058,6 +1380,20 @@ impl OrchestratorShell {
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_modal(window, cx);
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.active_modal, Some(ActiveModal::CommandPalette(_))) {
+            self.active_modal = None;
+            cx.notify();
+        } else {
+            self.open_command_palette(window, cx);
+        }
     }
 
     fn on_close_modal(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1593,6 +1929,38 @@ impl OrchestratorShell {
                                                         session.permission_mode,
                                                         &theme,
                                                     ))
+                                                    .child({
+                                                        let view_rename = cx.entity();
+                                                        let session_for_rename = session.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "rename-agent-{}",
+                                                                session.id
+                                                            )))
+                                                            .px(px(4.0))
+                                                            .rounded_sm()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .hover(|s| {
+                                                                s.bg(theme.bg_elevated)
+                                                                    .text_color(theme.text_primary)
+                                                            })
+                                                            .child("✎")
+                                                            .on_click(move |_, window, cx| {
+                                                                cx.stop_propagation();
+                                                                view_rename.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.open_rename_session_modal(
+                                                                            session_for_rename
+                                                                                .clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            })
+                                                    })
                                                     .child(
                                                         div()
                                                             .id(SharedString::from(format!(
@@ -1713,7 +2081,7 @@ impl OrchestratorShell {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child("⌘B • ⌘⇧D • ⌘J • ⌘,"),
+                            .child("⌘K • ⌘B • ⌘⇧D • ⌘J • ⌘,"),
                     )
                     .child(button(
                         "refresh-worktrees-btn",
@@ -4246,6 +4614,7 @@ impl Render for OrchestratorShell {
             .on_action(cx.listener(Self::toggle_diff_panel))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_close_modal))
             .on_action(cx.listener(Self::close_window))
             .on_mouse_down(
@@ -4310,7 +4679,20 @@ impl Render for OrchestratorShell {
                 ActiveModal::AddProject(view) => el.child(view),
                 ActiveModal::NewAgent(view) => el.child(view),
                 ActiveModal::DeleteSession(view) => el.child(view),
+                ActiveModal::RenameSession(view) => el.child(view),
+                ActiveModal::CommandPalette(view) => el.child(view),
             })
             .into_any_element()
+    }
+}
+
+fn truncate_notification_text(input: &str, max_chars: usize) -> String {
+    let single_line: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
     }
 }
