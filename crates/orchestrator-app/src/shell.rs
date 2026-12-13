@@ -16,8 +16,8 @@ use crate::theme::{
     TERMINAL_MIN_HEIGHT, Theme,
 };
 use crate::ui::{
-    ButtonSize, ButtonVariant, TabOption, TextInput, TextInputEvent, button, icon_button,
-    mode_badge, render_markdown, status_badge, tab_bar, tag,
+    ButtonSize, ButtonVariant, TabOption, TextArea, TextAreaEvent, TextInput, TextInputEvent,
+    button, icon_button, mode_badge, render_markdown, status_badge, tab_bar, tag,
 };
 use gpui::{
     Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
@@ -124,7 +124,7 @@ pub struct OrchestratorShell {
     copy_feedback_nonce: u64,
 
     focus_handle: FocusHandle,
-    composer: Entity<TextInput>,
+    composer: Entity<TextArea>,
     commit_input: Entity<TextInput>,
     onboarding_wizard: Option<Entity<OnboardingWizard>>,
     active_modal: Option<ActiveModal>,
@@ -181,8 +181,8 @@ impl OrchestratorShell {
             .unwrap_or_default();
 
         let composer = cx.new(|cx| {
-            TextInput::new(
-                "Prompt agent via ACP (Enter to send)...",
+            TextArea::new(
+                "Prompt agent via ACP (Enter to send, Shift+Enter for newline)...",
                 theme,
                 cx,
             )
@@ -190,8 +190,8 @@ impl OrchestratorShell {
 
         let commit_input = cx.new(|cx| TextInput::new("Commit message…", theme, cx));
 
-        cx.subscribe(&composer, |this, _input, event: &TextInputEvent, cx| {
-            if let TextInputEvent::Submit(text) = event {
+        cx.subscribe(&composer, |this, _input, event: &TextAreaEvent, cx| {
+            if let TextAreaEvent::Submit(text) = event {
                 this.submit_prompt(text.clone(), cx);
             }
         })
@@ -2511,7 +2511,7 @@ impl OrchestratorShell {
                 div()
                     .flex_none()
                     .flex()
-                    .items_center()
+                    .items_end()
                     .gap(px(8.0))
                     .p(px(12.0))
                     .bg(theme.bg_panel)
@@ -2870,8 +2870,27 @@ impl OrchestratorShell {
                 .into_any_element();
         }
 
-        // User messages render as crisp right-aligned accent bubbles.
+        // User messages render as crisp right-aligned accent bubbles, preserving newlines.
         if msg.role == ChatMessageRole::User {
+            let user_body = if msg.text.contains('\n') {
+                let lines: Vec<String> = msg.text.split('\n').map(ToString::to_string).collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(lines.into_iter().map(|line| {
+                        div()
+                            .min_h(px(20.0))
+                            .child(if line.is_empty() {
+                                " ".to_string()
+                            } else {
+                                line
+                            })
+                    }))
+                    .into_any_element()
+            } else {
+                div().child(msg.text).into_any_element()
+            };
+
             return div()
                 .flex()
                 .w_full()
@@ -2886,7 +2905,7 @@ impl OrchestratorShell {
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(rgb(0xffffff))
-                        .child(msg.text),
+                        .child(user_body),
                 )
                 .into_any_element();
         }
