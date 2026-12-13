@@ -4,7 +4,7 @@
 
 A native desktop agent orchestrator built with **Rust** and **raw GPUI**, inspired by **T3Code** and **Orca**.
 
-Development is split into **3 Phases**, and each phase is broken down into small, sequential **Steps**. Every step ends with a **Human Testing Checkpoint** so we verify real behavior by hand before moving to the next step.
+Development is split into **4 Phases**, and each phase is broken down into small, sequential **Steps**. Every step ends with a **Human Testing Checkpoint** so we verify real behavior by hand before moving to the next step.
 
 ## Core Pillars
 
@@ -30,18 +30,21 @@ Development is split into **3 Phases**, and each phase is broken down into small
 7. **Step 1.7:** Embedded Terminal (Machine Default Shell)
 8. **Step 1.8:** SQLite Persistence & Parallel Multi-Agent Polish
 
-### [Phase 2: App Usability & First-Boot Experience](./02-usability-and-onboarding.md)
+### [Phase 2: App Usability & First-Boot Experience](./02-usability-and-onboarding.md) *(Complete)*
 1. **Step 2.1:** Environment Auto-Detection & Live ACP Connection Test
 2. **Step 2.2:** First-Boot Onboarding Wizard (4-Screen Flow)
 3. **Step 2.3:** Clean Workspace Home Screen (No-Selection State)
 4. **Step 2.4:** Rich Markdown Chat Rendering & Smart Auto-Scroll
 5. **Step 2.5:** Multi-Line Prompt Composer (`Shift+Enter` & Auto-Grow)
 6. **Step 2.6:** Command Palette (`⌘K`), Session Renaming & Native Notifications
-7. **Step 2.7:** Standard ACP Model & Config Option Selection
+7. **Step 2.7:** Standard ACP Model & Effort Selection
 
-### [Phase 3: Daemon, Remote Connections & Linux](./03-remote-and-linux.md) *(Planned)*
-1. **Step 3.1:** Unified Host WebSocket Server & Remote Client (Localhost Loopback Test)
-2. **Step 3.2:** Headless `orchestrator-daemon` Binary
-3. **Step 3.3:** Cloudflare Tunnels (Managed & Bring-Your-Own in Config UI) + App-to-App Control
-4. **Step 3.4:** Multi-Machine Sidebar UX & Remote IDE Opening
-5. **Step 3.5:** Linux Cross-Platform Support & Release Hardening
+### [Phase 3: Automatic Updates](./03-auto-updates.md) *(Analysis / Design)*
+- GitHub-backed update manifest (`latest.json`), cryptographic verification, in-app update settings, and seamless macOS/Linux self-update flow.
+
+### [Phase 4: Daemon, Remote Connections & Linux](./04-remote-and-linux.md) *(Planned)*
+1. **Step 4.1:** Unified Host WebSocket Server & Remote Client (Localhost Loopback Test)
+2. **Step 4.2:** Headless `orchestrator-daemon` Binary
+3. **Step 4.3:** Cloudflare Tunnels (Managed & Bring-Your-Own in Config UI) + App-to-App Control
+4. **Step 4.4:** Multi-Machine Sidebar UX & Remote IDE Opening
+5. **Step 4.5:** Linux Cross-Platform Support & Release Hardening
