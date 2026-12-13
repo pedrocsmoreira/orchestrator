@@ -13,7 +13,8 @@ use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, CreateSessionRequest,
     DetectedEnvironment, DiffBundle, HarnessConfig, HarnessTestResult, HostClient, HostId,
     HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary, ProtocolError,
-    SessionEvent, TerminalId, TerminalSummary, TurnCheckpoint,
+    SessionConfigCategory, SessionEvent, SessionSelectOption, TerminalId, TerminalSummary,
+    TurnCheckpoint,
 };
 use orchestrator_pty::{PtyEvent, PtySession};
 use std::collections::HashMap;
@@ -56,6 +57,7 @@ pub struct LocalHost {
     sessions: Arc<RwLock<Vec<AgentSessionSummary>>>,
     turns: Arc<RwLock<HashMap<AgentSessionId, Vec<TurnCheckpoint>>>>,
     messages: Arc<RwLock<HashMap<AgentSessionId, Vec<ChatMessage>>>>,
+    config_options: Arc<RwLock<HashMap<AgentSessionId, Vec<SessionSelectOption>>>>,
     pending_permissions: Arc<Mutex<HashMap<Uuid, StoredPermission>>>,
     active_acp: Arc<Mutex<HashMap<AgentSessionId, ActiveAcpSession>>>,
     terminals: Arc<Mutex<HashMap<TerminalId, ActiveTerminal>>>,
@@ -167,6 +169,7 @@ impl LocalHost {
             sessions: Arc::new(RwLock::new(loaded.sessions)),
             turns: Arc::new(RwLock::new(loaded.turns)),
             messages: Arc::new(RwLock::new(loaded.messages)),
+            config_options: Arc::new(RwLock::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             active_acp: Arc::new(Mutex::new(HashMap::new())),
             terminals: Arc::new(Mutex::new(HashMap::new())),
@@ -252,6 +255,127 @@ impl LocalHost {
             .ok()
             .and_then(|guard| guard.get(&session_id).cloned())
             .unwrap_or_default()
+    }
+
+    pub fn config_options_snapshot(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Vec<SessionSelectOption> {
+        self.config_options
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Ensures the ACP subprocess for `session_id` is connected so advertised models
+    /// and config options populate immediately without waiting for the first prompt.
+    pub fn connect_session_sync(&self, session_id: AgentSessionId) -> Result<(), ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Ok(());
+        }
+
+        let config = self.config_snapshot();
+        let harness = config
+            .harnesses
+            .iter()
+            .find(|h| h.id == session.harness_id)
+            .or_else(|| config.default_harness())
+            .cloned()
+            .ok_or_else(|| {
+                ProtocolError::InvalidConfig("no ACP harness configured".to_string())
+            })?;
+
+        let _ = self.ensure_acp_session(&session, &harness)?;
+        Ok(())
+    }
+
+    /// Updates a standard ACP `SessionConfigOption` (such as Model or Thought Level)
+    /// for `session_id`, connecting the ACP session first if needed.
+    pub fn set_session_config_option_sync(
+        &self,
+        session_id: AgentSessionId,
+        config_id: String,
+        value: String,
+    ) -> Result<Vec<SessionSelectOption>, ProtocolError> {
+        let session = self
+            .sessions_snapshot()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ProtocolError::SessionNotFound(session_id))?;
+
+        if session.worktree_missing || !session.worktree_path.exists() {
+            return Err(ProtocolError::Git(format!(
+                "Worktree directory is missing on disk: {}",
+                session.worktree_path.display()
+            )));
+        }
+
+        let config = self.config_snapshot();
+        let harness = config
+            .harnesses
+            .iter()
+            .find(|h| h.id == session.harness_id)
+            .or_else(|| config.default_harness())
+            .cloned()
+            .ok_or_else(|| {
+                ProtocolError::InvalidConfig("no ACP harness configured".to_string())
+            })?;
+
+        let (handle, _, _) = self.ensure_acp_session(&session, &harness)?;
+
+        // Optimistically update local snapshot and persist model/effort immediately so the UI
+        // responds instantaneously while the ACP round-trip confirms.
+        let mut updated_options = self.config_options_snapshot(session_id);
+        let mut selected_model: Option<(String, String)> = None;
+        let mut selected_effort: Option<(String, String)> = None;
+        for opt in &mut updated_options {
+            if opt.id == config_id {
+                opt.current_value = value.clone();
+                if opt.category == SessionConfigCategory::Model {
+                    selected_model = Some((value.clone(), opt.current_choice_name().to_string()));
+                } else if opt.category == SessionConfigCategory::ThoughtLevel {
+                    selected_effort = Some((value.clone(), opt.current_choice_name().to_string()));
+                }
+            }
+        }
+        if let Ok(mut guard) = self.config_options.write() {
+            guard.insert(session_id, updated_options.clone());
+        }
+        if let Some((mid, mname)) = selected_model {
+            if let Ok(mut guard) = self.sessions.write()
+                && let Some(s) = guard.iter_mut().find(|s| s.id == session_id)
+            {
+                s.model_id = Some(mid.clone());
+                s.model_name = Some(mname.clone());
+            }
+            let _ = self
+                .db
+                .update_session_model(session_id, Some(&mid), Some(&mname));
+        }
+        if let Some((eid, ename)) = selected_effort {
+            if let Ok(mut guard) = self.sessions.write()
+                && let Some(s) = guard.iter_mut().find(|s| s.id == session_id)
+            {
+                s.effort_id = Some(eid.clone());
+                s.effort_name = Some(ename.clone());
+            }
+            let _ = self
+                .db
+                .update_session_effort(session_id, Some(&eid), Some(&ename));
+        }
+
+        handle
+            .set_config_option(config_id, value)
+            .map_err(|err| ProtocolError::Acp(err.to_string()))?;
+
+        Ok(updated_options)
     }
 
     pub fn get_turn_diff_sync(
@@ -870,6 +994,10 @@ impl LocalHost {
             worktree_path: created.worktree_path,
             harness_id: harness.id,
             harness_name: harness.name,
+            model_id: None,
+            model_name: None,
+            effort_id: None,
+            effort_name: None,
             status: AgentStatus::Idle,
             permission_mode,
             is_dirty: false,
@@ -949,6 +1077,9 @@ impl LocalHost {
         }
         if let Ok(mut turns) = self.turns.write() {
             turns.remove(&session_id);
+        }
+        if let Ok(mut opts) = self.config_options.write() {
+            opts.remove(&session_id);
         }
 
         let mut sessions = self
@@ -1146,6 +1277,8 @@ impl LocalHost {
                     harness,
                     session.worktree_path.clone(),
                     session.permission_mode,
+                    session.model_id.clone(),
+                    session.effort_id.clone(),
                     acp_tx,
                 )
                 .map_err(|err| ProtocolError::Acp(err.to_string()))?,
@@ -1168,6 +1301,7 @@ impl LocalHost {
         let worktree_path = session.worktree_path.clone();
         let sessions_ref = self.sessions.clone();
         let turns_ref = self.turns.clone();
+        let config_options_ref = self.config_options.clone();
         let db_ref = self.db.clone();
         let messages_ref = self.messages.clone();
         let pending_perms_ref = self.pending_permissions.clone();
@@ -1200,6 +1334,69 @@ impl LocalHost {
                         let _ = events_tx.send(SessionEvent::MessageAdded {
                             session_id,
                             message: sys_msg,
+                        });
+                    }
+                    AcpEvent::ConfigOptionsUpdated(options) => {
+                        if let Ok(mut guard) = config_options_ref.write() {
+                            guard.insert(session_id, options.clone());
+                        }
+                        let (model_id, model_name) = options
+                            .iter()
+                            .find(|opt| opt.category == SessionConfigCategory::Model)
+                            .map(|opt| {
+                                (
+                                    Some(opt.current_value.clone()),
+                                    Some(opt.current_choice_name().to_string()),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        let (effort_id, effort_name) = options
+                            .iter()
+                            .find(|opt| opt.category == SessionConfigCategory::ThoughtLevel)
+                            .map(|opt| {
+                                (
+                                    Some(opt.current_value.clone()),
+                                    Some(opt.current_choice_name().to_string()),
+                                )
+                            })
+                            .unwrap_or((None, None));
+
+                        if model_id.is_some() || effort_id.is_some() {
+                            if let Ok(mut guard) = sessions_ref.write()
+                                && let Some(s) = guard.iter_mut().find(|s| s.id == session_id)
+                            {
+                                if model_id.is_some() {
+                                    s.model_id = model_id.clone();
+                                    s.model_name = model_name.clone();
+                                }
+                                if effort_id.is_some() {
+                                    s.effort_id = effort_id.clone();
+                                    s.effort_name = effort_name.clone();
+                                }
+                            }
+                            if model_id.is_some() {
+                                let _ = db_ref.update_session_model(
+                                    session_id,
+                                    model_id.as_deref(),
+                                    model_name.as_deref(),
+                                );
+                            }
+                            if effort_id.is_some() {
+                                let _ = db_ref.update_session_effort(
+                                    session_id,
+                                    effort_id.as_deref(),
+                                    effort_name.as_deref(),
+                                );
+                            }
+                        }
+
+                        let _ = events_tx.send(SessionEvent::ConfigOptionsUpdated {
+                            session_id,
+                            options,
+                            model_id,
+                            model_name,
+                            effort_id,
+                            effort_name,
                         });
                     }
                     AcpEvent::TextDelta(delta) => {
@@ -1543,6 +1740,26 @@ impl HostClient for LocalHost {
         self.set_permission_mode_sync(session_id, mode)
     }
 
+    async fn connect_session(&self, session_id: AgentSessionId) -> Result<(), ProtocolError> {
+        self.connect_session_sync(session_id)
+    }
+
+    async fn list_session_config_options(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<SessionSelectOption>, ProtocolError> {
+        Ok(self.config_options_snapshot(session_id))
+    }
+
+    async fn set_session_config_option(
+        &self,
+        session_id: AgentSessionId,
+        config_id: String,
+        value: String,
+    ) -> Result<Vec<SessionSelectOption>, ProtocolError> {
+        self.set_session_config_option_sync(session_id, config_id, value)
+    }
+
     async fn list_messages(
         &self,
         session_id: AgentSessionId,
@@ -1817,18 +2034,34 @@ mod tests {
         };
         host.db.upsert_turn_checkpoint(session.id, &cp).unwrap();
 
-        // Rename session and confirm it persists across SQLite reload.
+        // Rename session and persist model choice, then confirm both persist across SQLite reload.
         let renamed = host
             .rename_session(session.id, "Renamed Persistence Agent".to_string())
             .await
             .unwrap();
         assert_eq!(renamed.name, "Renamed Persistence Agent");
+        host.db
+            .update_session_model(session.id, Some("gemini-2.5-pro"), Some("Gemini 2.5 Pro"))
+            .unwrap();
+        host.db
+            .update_session_effort(session.id, Some("high"), Some("High"))
+            .unwrap();
         drop(host);
 
-        // Reload from SQLite and verify messages, renamed title, and checkpoints restored cleanly.
+        // Reload from SQLite and verify messages, renamed title, model, effort, and checkpoints restored cleanly.
         let reloaded = LocalHost::with_config_path(cfg_path.clone());
         let reloaded_sessions = reloaded.list_sessions().await.unwrap();
         assert_eq!(reloaded_sessions[0].name, "Renamed Persistence Agent");
+        assert_eq!(
+            reloaded_sessions[0].model_id.as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            reloaded_sessions[0].model_name.as_deref(),
+            Some("Gemini 2.5 Pro")
+        );
+        assert_eq!(reloaded_sessions[0].effort_id.as_deref(), Some("high"));
+        assert_eq!(reloaded_sessions[0].effort_name.as_deref(), Some("High"));
         let msgs = reloaded.list_messages(session.id).await.unwrap();
         let restored = msgs.iter().find(|m| m.id == rich_msg.id).expect("message restored");
         assert_eq!(restored.text, "Completed refactoring.");

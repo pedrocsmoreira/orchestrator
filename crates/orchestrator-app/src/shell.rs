@@ -33,8 +33,8 @@ use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
     DiffBundle, DiffLineKind, FileChangeStatus, HostInfo, PendingPermission, PermissionMode,
-    ProjectId, ProjectSummary, SessionEvent, TerminalId, TerminalSummary, ToolCallState,
-    TurnCheckpoint,
+    ProjectId, ProjectSummary, SessionConfigCategory, SessionEvent, SessionSelectOption,
+    TerminalId, TerminalSummary, ToolCallState, TurnCheckpoint,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -117,6 +117,7 @@ pub struct OrchestratorShell {
     sessions: Vec<AgentSessionSummary>,
     active_session_id: Option<AgentSessionId>,
     messages: HashMap<AgentSessionId, Vec<ChatMessage>>,
+    session_config_options: HashMap<AgentSessionId, Vec<SessionSelectOption>>,
     pending_permissions: HashMap<AgentSessionId, Vec<PendingPermission>>,
     turns: HashMap<AgentSessionId, Vec<TurnCheckpoint>>,
     selected_turn: HashMap<AgentSessionId, usize>,
@@ -137,6 +138,7 @@ pub struct OrchestratorShell {
     onboarding_wizard: Option<Entity<OnboardingWizard>>,
     active_modal: Option<ActiveModal>,
     permission_menu_open: bool,
+    open_config_menu: Option<String>,
     theme: Theme,
 
     sidebar_open: bool,
@@ -238,6 +240,7 @@ impl OrchestratorShell {
             sessions,
             active_session_id,
             messages,
+            session_config_options: HashMap::new(),
             pending_permissions,
             turns,
             selected_turn,
@@ -257,6 +260,7 @@ impl OrchestratorShell {
             onboarding_wizard: None,
             active_modal: None,
             permission_menu_open: false,
+            open_config_menu: None,
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -275,6 +279,7 @@ impl OrchestratorShell {
             shell.launch_onboarding_wizard(false, cx);
         } else if let Some(sid) = active_session_id {
             shell.ensure_terminal_for_session(sid, cx);
+            let _ = shell.host.connect_session_sync(sid);
         }
 
         shell
@@ -293,6 +298,7 @@ impl OrchestratorShell {
                 this.onboarding_wizard = None;
                 if let Some(sid) = this.active_session_id {
                     this.ensure_terminal_for_session(sid, cx);
+                    let _ = this.host.connect_session_sync(sid);
                 }
                 this.set_info_notice("Setup complete — configuration saved.", cx);
             }
@@ -330,6 +336,28 @@ impl OrchestratorShell {
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                     session.is_dirty = is_dirty;
                     session.changed_files = changed_files;
+                }
+            }
+            SessionEvent::ConfigOptionsUpdated {
+                session_id,
+                options,
+                model_id,
+                model_name,
+                effort_id,
+                effort_name,
+            } => {
+                self.session_config_options.insert(session_id, options);
+                if (model_id.is_some() || effort_id.is_some())
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+                {
+                    if model_id.is_some() {
+                        session.model_id = model_id;
+                        session.model_name = model_name;
+                    }
+                    if effort_id.is_some() {
+                        session.effort_id = effort_id;
+                        session.effort_name = effort_name;
+                    }
                 }
             }
             SessionEvent::MessageAdded {
@@ -646,6 +674,8 @@ impl OrchestratorShell {
 
     fn select_session(&mut self, session_id: AgentSessionId, cx: &mut Context<Self>) {
         self.active_session_id = Some(session_id);
+        self.permission_menu_open = false;
+        self.open_config_menu = None;
         self.selected_diff_file = None;
         self.notice = None;
         self.force_scroll_chat_to_bottom();
@@ -653,15 +683,57 @@ impl OrchestratorShell {
         if self.terminal_open {
             self.ensure_terminal_for_session(session_id, cx);
         }
+        let _ = self.host.connect_session_sync(session_id);
         cx.notify();
     }
 
     fn go_home(&mut self, cx: &mut Context<Self>) {
         self.active_session_id = None;
         self.permission_menu_open = false;
+        self.open_config_menu = None;
         self.selected_diff_file = None;
         self.active_diff = DiffBundle::default();
         cx.notify();
+    }
+
+    fn set_active_config_option(
+        &mut self,
+        config_id: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active_session_id else {
+            return;
+        };
+        self.open_config_menu = None;
+        match self
+            .host
+            .set_session_config_option_sync(session_id, config_id, value)
+        {
+            Ok(updated) => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    if let Some(model_opt) = updated
+                        .iter()
+                        .find(|opt| opt.category == SessionConfigCategory::Model)
+                    {
+                        session.model_id = Some(model_opt.current_value.clone());
+                        session.model_name = Some(model_opt.current_choice_name().to_string());
+                    }
+                    if let Some(effort_opt) = updated
+                        .iter()
+                        .find(|opt| opt.category == SessionConfigCategory::ThoughtLevel)
+                    {
+                        session.effort_id = Some(effort_opt.current_value.clone());
+                        session.effort_name = Some(effort_opt.current_choice_name().to_string());
+                    }
+                }
+                self.session_config_options.insert(session_id, updated);
+                cx.notify();
+            }
+            Err(err) => {
+                self.set_error_notice(err.to_string(), cx);
+            }
+        }
     }
 
     fn ensure_terminal_for_session(
@@ -1013,6 +1085,7 @@ impl OrchestratorShell {
                 if this.terminal_open {
                     this.ensure_terminal_for_session(session.id, cx);
                 }
+                let _ = this.host.connect_session_sync(session.id);
                 this.active_modal = None;
                 this.set_info_notice(
                     format!(
@@ -1052,6 +1125,7 @@ impl OrchestratorShell {
                 DeleteSessionEvent::Deleted(deleted_id) => {
                     this.sessions = this.host.sessions_snapshot();
                     this.messages.remove(deleted_id);
+                    this.session_config_options.remove(deleted_id);
                     this.pending_permissions.remove(deleted_id);
                     this.turns.remove(deleted_id);
                     this.selected_turn.remove(deleted_id);
@@ -1213,6 +1287,60 @@ impl OrchestratorShell {
                     action: PaletteAction::SetPermissionMode(mode),
                 });
             }
+            if let Some(sid) = self.active_session_id
+                && let Some(opts) = self.session_config_options.get(&sid)
+            {
+                if let Some(model_opt) = opts
+                    .iter()
+                    .find(|o| o.category == SessionConfigCategory::Model)
+                {
+                    for choice in &model_opt.choices {
+                        let is_current = choice.value == model_opt.current_value;
+                        cmds.push(PaletteCommand {
+                            id: format!("model-{}", choice.value),
+                            category: "Model",
+                            title: if is_current {
+                                format!("Switch Model: {} (current)", choice.name)
+                            } else {
+                                format!("Switch Model: {}", choice.name)
+                            },
+                            subtitle: choice.description.clone().or_else(|| choice.group.clone()),
+                            shortcut: None,
+                            action: PaletteAction::SetConfigOption {
+                                config_id: model_opt.id.clone(),
+                                option_name: "model".to_string(),
+                                value: choice.value.clone(),
+                                label: choice.name.clone(),
+                            },
+                        });
+                    }
+                }
+                if let Some(effort_opt) = opts
+                    .iter()
+                    .find(|o| o.category == SessionConfigCategory::ThoughtLevel)
+                {
+                    for choice in &effort_opt.choices {
+                        let is_current = choice.value == effort_opt.current_value;
+                        cmds.push(PaletteCommand {
+                            id: format!("effort-{}", choice.value),
+                            category: "Effort",
+                            title: if is_current {
+                                format!("Switch Effort: {} (current)", choice.name)
+                            } else {
+                                format!("Switch Effort: {}", choice.name)
+                            },
+                            subtitle: choice.description.clone().or_else(|| choice.group.clone()),
+                            shortcut: None,
+                            action: PaletteAction::SetConfigOption {
+                                config_id: effort_opt.id.clone(),
+                                option_name: "effort".to_string(),
+                                value: choice.value.clone(),
+                                label: choice.name.clone(),
+                            },
+                        });
+                    }
+                }
+            }
         }
 
         // Panel toggles & app commands
@@ -1342,6 +1470,15 @@ impl OrchestratorShell {
                 cx.notify();
             }
             PaletteAction::SetPermissionMode(mode) => self.set_permission_mode(mode, cx),
+            PaletteAction::SetConfigOption {
+                config_id,
+                option_name,
+                value,
+                label,
+            } => {
+                self.set_active_config_option(config_id, value, cx);
+                self.set_info_notice(format!("Switched {option_name} to {label}."), cx);
+            }
             PaletteAction::OpenSettings => self.open_settings_modal(window, cx),
             PaletteAction::RerunOnboarding => self.launch_onboarding_wizard(true, cx),
             PaletteAction::RefreshWorktrees => self.refresh_worktrees(cx),
@@ -1403,6 +1540,9 @@ impl OrchestratorShell {
         }
         if self.permission_menu_open {
             self.permission_menu_open = false;
+            changed = true;
+        }
+        if self.open_config_menu.take().is_some() {
             changed = true;
         }
         if changed {
@@ -2886,6 +3026,8 @@ impl OrchestratorShell {
                     .border_t_1()
                     .border_color(theme.border_subtle)
                     .child(self.render_permission_select(active_mode, cx))
+                    .child(self.render_model_selector(active_session.as_ref(), cx))
+                    .child(self.render_effort_selector(active_session.as_ref(), cx))
                     .child(self.composer.clone())
                     .child(if is_running {
                         div()
@@ -2984,6 +3126,9 @@ impl OrchestratorShell {
                         cx.stop_propagation();
                         view_toggle.update(cx, |this, cx| {
                             this.permission_menu_open = !this.permission_menu_open;
+                            if this.permission_menu_open {
+                                this.open_config_menu = None;
+                            }
                             cx.notify();
                         });
                     })
@@ -3082,6 +3227,358 @@ impl OrchestratorShell {
                                     )
                                 })
                         })),
+                )
+            })
+    }
+
+    fn render_model_selector(
+        &self,
+        active_session: Option<&AgentSessionSummary>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let model_opt = self
+            .active_session_id
+            .and_then(|sid| self.session_config_options.get(&sid))
+            .and_then(|opts| {
+                opts.iter()
+                    .find(|o| o.category == SessionConfigCategory::Model)
+                    .cloned()
+            });
+
+        if let Some(opt) = model_opt {
+            return self
+                .render_config_option_select(opt, cx)
+                .into_any_element();
+        }
+
+        // Before ACP `session/new` returns config options (or if harness doesn't advertise models),
+        // show a subtle status pill with the saved model name (or "Model…") that retries connect on click.
+        let theme = self.theme;
+        let fallback_label = active_session
+            .and_then(|s| s.model_name.clone())
+            .unwrap_or_else(|| "Model".to_string());
+        let menu_id = "__model_fallback__".to_string();
+        let is_open = self.open_config_menu.as_deref() == Some(menu_id.as_str());
+        let view_toggle = cx.entity();
+
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id("model-select-fallback-trigger")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(32.0))
+                    .max_w(px(170.0))
+                    .px(px(10.0))
+                    .rounded_md()
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(if is_open {
+                        theme.border_focus
+                    } else {
+                        theme.border_default
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_toggle.update(cx, |this, cx| {
+                            this.permission_menu_open = false;
+                            if this.open_config_menu.as_deref() == Some("__model_fallback__") {
+                                this.open_config_menu = None;
+                            } else {
+                                this.open_config_menu = Some("__model_fallback__".to_string());
+                                if let Some(sid) = this.active_session_id {
+                                    let _ = this.host.connect_session_sync(sid);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(fallback_label),
+                    )
+                    .child(
+                        svg()
+                            .path(ICON_CHEVRON_DOWN)
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .when(is_open, |el| {
+                el.child(
+                    div()
+                        .id("model-select-fallback-popover")
+                        .absolute()
+                        .left_0()
+                        .bottom(px(36.0))
+                        .w(px(260.0))
+                        .p(px(10.0))
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(theme.text_muted)
+                        .child("Connecting to ACP harness for available models… If this harness doesn't advertise selectable models, its default model will be used."),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_effort_selector(
+        &self,
+        active_session: Option<&AgentSessionSummary>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let effort_opt = self
+            .active_session_id
+            .and_then(|sid| self.session_config_options.get(&sid))
+            .and_then(|opts| {
+                opts.iter()
+                    .find(|o| o.category == SessionConfigCategory::ThoughtLevel)
+                    .cloned()
+            });
+
+        if let Some(opt) = effort_opt {
+            return self
+                .render_config_option_select(opt, cx)
+                .into_any_element();
+        }
+
+        // Only show a compact placeholder if the session is still warming up (no config options
+        // received yet) or already has a saved effort preference; once connected, if the active
+        // model/harness doesn't support effort levels, stay cleanly hidden.
+        let has_loaded_options = self
+            .active_session_id
+            .and_then(|sid| self.session_config_options.get(&sid))
+            .is_some_and(|opts| !opts.is_empty());
+
+        if has_loaded_options {
+            return div().into_any_element();
+        }
+
+        let Some(saved_effort) = active_session.and_then(|s| s.effort_name.clone()) else {
+            return div().into_any_element();
+        };
+
+        let theme = self.theme;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded_md()
+            .bg(theme.bg_elevated)
+            .border_1()
+            .border_color(theme.border_default)
+            .text_size(px(12.0))
+            .text_color(theme.text_muted)
+            .child(saved_effort)
+            .into_any_element()
+    }
+
+    fn render_config_option_select(
+        &self,
+        opt: SessionSelectOption,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let opt_id = opt.id.clone();
+        let is_open = self.open_config_menu.as_deref() == Some(opt_id.as_str());
+        let trigger_label = opt.current_choice_name().to_string();
+        let view_toggle = cx.entity();
+        let opt_id_for_toggle = opt_id.clone();
+
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id(SharedString::from(format!("config-select-trigger-{opt_id}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(32.0))
+                    .max_w(px(190.0))
+                    .px(px(10.0))
+                    .rounded_md()
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(if is_open {
+                        theme.border_focus
+                    } else {
+                        theme.border_default
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        let id = opt_id_for_toggle.clone();
+                        view_toggle.update(cx, |this, cx| {
+                            this.permission_menu_open = false;
+                            if this.open_config_menu.as_deref() == Some(id.as_str()) {
+                                this.open_config_menu = None;
+                            } else {
+                                this.open_config_menu = Some(id);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(trigger_label),
+                    )
+                    .child(
+                        svg()
+                            .path(ICON_CHEVRON_DOWN)
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .when(is_open, |el| {
+                let current_val = opt.current_value.clone();
+                let choices = opt.choices.clone();
+                let header_title = opt.name.to_uppercase();
+                let mut last_group: Option<String> = None;
+
+                let mut rows = vec![
+                    div()
+                        .px(px(8.0))
+                        .pt(px(4.0))
+                        .pb(px(4.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .text_size(px(10.0))
+                        .text_color(theme.text_muted)
+                        .child(header_title)
+                        .into_any_element(),
+                ];
+                for (idx, choice) in choices.into_iter().enumerate() {
+                    if choice.group.is_some() && choice.group != last_group {
+                        if let Some(group_name) = choice.group.clone() {
+                            rows.push(
+                                div()
+                                    .px(px(8.0))
+                                    .pt(if idx == 0 { px(4.0) } else { px(8.0) })
+                                    .pb(px(2.0))
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(group_name.to_uppercase())
+                                    .into_any_element(),
+                            );
+                        }
+                        last_group = choice.group.clone();
+                    }
+
+                    let is_selected = choice.value == current_val;
+                    let view_pick = cx.entity();
+                    let cfg_id = opt_id.clone();
+                    let val = choice.value.clone();
+
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!(
+                                "config-opt-{opt_id}-{idx}"
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                theme.bg_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(move |s| {
+                                if is_selected { s } else { s.bg(theme.bg_hover) }
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let cid = cfg_id.clone();
+                                let v = val.clone();
+                                view_pick.update(cx, |this, cx| {
+                                    this.set_active_config_option(cid, v, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child(choice.name),
+                                    )
+                                    .when_some(choice.description, |inner, desc| {
+                                        inner.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child(desc),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.accent)
+                                    .child(if is_selected { "✓" } else { "" }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("config-select-popover-{opt_id}")))
+                        .absolute()
+                        .left_0()
+                        .bottom(px(36.0))
+                        .min_w(px(250.0))
+                        .max_w(px(340.0))
+                        .max_h(px(280.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(rows),
                 )
             })
     }
@@ -4620,8 +5117,15 @@ impl Render for OrchestratorShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.permission_menu_open {
                         this.permission_menu_open = false;
+                        changed = true;
+                    }
+                    if this.open_config_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),

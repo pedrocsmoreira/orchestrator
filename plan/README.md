@@ -37,6 +37,7 @@ Development is split into **3 Phases**, and each phase is broken down into small
 4. **Step 2.4:** Rich Markdown Chat Rendering & Smart Auto-Scroll
 5. **Step 2.5:** Multi-Line Prompt Composer (`Shift+Enter` & Auto-Grow)
 6. **Step 2.6:** Command Palette (`⌘K`), Session Renaming & Native Notifications
+7. **Step 2.7:** Standard ACP Model & Config Option Selection
 
 ### [Phase 3: Daemon, Remote Connections & Linux](./03-remote-and-linux.md) *(Planned)*
 1. **Step 3.1:** Unified Host WebSocket Server & Remote Client (Localhost Loopback Test)

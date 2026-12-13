@@ -4,8 +4,8 @@ pub mod diff;
 pub mod env;
 
 pub use chat::{
-    ChatMessage, ChatMessageRole, PendingPermission, PermissionChoice, SessionEvent, ToolCallItem,
-    ToolCallState,
+    ChatMessage, ChatMessageRole, PendingPermission, PermissionChoice, SessionConfigCategory,
+    SessionConfigChoice, SessionEvent, SessionSelectOption, ToolCallItem, ToolCallState,
 };
 pub use config::{
     AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
@@ -147,6 +147,14 @@ pub struct AgentSessionSummary {
     #[serde(default)]
     pub harness_id: String,
     pub harness_name: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub effort_id: Option<String>,
+    #[serde(default)]
+    pub effort_name: Option<String>,
     pub status: AgentStatus,
     pub permission_mode: PermissionMode,
     #[serde(default)]
@@ -250,6 +258,17 @@ pub trait HostClient: Send + Sync {
         session_id: AgentSessionId,
         mode: PermissionMode,
     ) -> Result<(), ProtocolError>;
+    async fn connect_session(&self, session_id: AgentSessionId) -> Result<(), ProtocolError>;
+    async fn list_session_config_options(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Vec<SessionSelectOption>, ProtocolError>;
+    async fn set_session_config_option(
+        &self,
+        session_id: AgentSessionId,
+        config_id: String,
+        value: String,
+    ) -> Result<Vec<SessionSelectOption>, ProtocolError>;
     async fn list_messages(
         &self,
         session_id: AgentSessionId,

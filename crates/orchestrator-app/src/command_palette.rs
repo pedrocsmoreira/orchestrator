@@ -33,6 +33,12 @@ pub enum PaletteAction {
     ToggleDiffPanel,
     ToggleTerminal,
     SetPermissionMode(PermissionMode),
+    SetConfigOption {
+        config_id: String,
+        option_name: String,
+        value: String,
+        label: String,
+    },
     OpenSettings,
     RerunOnboarding,
     RefreshWorktrees,

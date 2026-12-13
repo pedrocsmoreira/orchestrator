@@ -143,6 +143,52 @@ impl ChatMessage {
     }
 }
 
+/// Semantic category of a standard ACP `SessionConfigOption`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionConfigCategory {
+    Model,
+    ThoughtLevel,
+    Speed,
+    Mode,
+    Other(String),
+}
+
+/// One selectable value within a standard ACP `SessionConfigOption`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// A single-select session configuration option advertised by an ACP harness
+/// (e.g. model picker, reasoning/thought level, speed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSelectOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub category: SessionConfigCategory,
+    pub current_value: String,
+    #[serde(default)]
+    pub choices: Vec<SessionConfigChoice>,
+}
+
+impl SessionSelectOption {
+    pub fn current_choice_name(&self) -> &str {
+        self.choices
+            .iter()
+            .find(|c| c.value == self.current_value)
+            .map(|c| c.name.as_str())
+            .unwrap_or(&self.current_value)
+    }
+}
+
 /// Real-time events broadcast by a host runtime as ACP sessions execute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -155,6 +201,14 @@ pub enum SessionEvent {
         session_id: AgentSessionId,
         is_dirty: bool,
         changed_files: usize,
+    },
+    ConfigOptionsUpdated {
+        session_id: AgentSessionId,
+        options: Vec<SessionSelectOption>,
+        model_id: Option<String>,
+        model_name: Option<String>,
+        effort_id: Option<String>,
+        effort_name: Option<String>,
     },
     MessageAdded {
         session_id: AgentSessionId,

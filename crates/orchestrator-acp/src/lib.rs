@@ -3,15 +3,18 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, NewSessionRequest,
     PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionMode,
-    SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason, TextContent, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionMode,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo};
 use async_process::{Child, Command, Stdio};
 use futures::AsyncBufReadExt;
 use orchestrator_protocol::{
-    HarnessConfig, HarnessTestResult, PermissionChoice, PermissionMode, ToolCallItem, ToolCallState,
+    HarnessConfig, HarnessTestResult, PermissionChoice, PermissionMode, SessionConfigCategory,
+    SessionConfigChoice, SessionSelectOption, ToolCallItem, ToolCallState,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,6 +72,7 @@ pub enum AcpEvent {
         acp_session_id: String,
         agent_name: Option<String>,
     },
+    ConfigOptionsUpdated(Vec<SessionSelectOption>),
     TextDelta(String),
     ThoughtDelta(String),
     ToolCallUpserted(ToolCallItem),
@@ -88,6 +92,7 @@ pub enum AcpEvent {
 enum AcpCommand {
     Prompt { text: String },
     SetMode(PermissionMode),
+    SetConfigOption { config_id: String, value: String },
     Cancel,
     Shutdown,
 }
@@ -105,6 +110,8 @@ impl AcpSessionHandle {
         harness: &HarnessConfig,
         worktree_path: PathBuf,
         initial_mode: PermissionMode,
+        initial_model_id: Option<String>,
+        initial_effort_id: Option<String>,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> Result<Self, AcpError> {
         let resolved = resolve_harness_command(&harness.command)
@@ -161,6 +168,8 @@ impl AcpSessionHandle {
             transport,
             worktree_path,
             initial_mode,
+            initial_model_id,
+            initial_effort_id,
             event_tx,
             Some(child),
             stderr_tail,
@@ -178,20 +187,49 @@ impl AcpSessionHandle {
     where
         T: ConnectTo<Client> + Send + 'static,
     {
+        Self::connect_with_transport_and_prefs(
+            transport,
+            worktree_path,
+            initial_mode,
+            None,
+            None,
+            event_tx,
+        )
+    }
+
+    /// Connects an ACP client over any `ConnectTo<Client>` transport and restores
+    /// `initial_model_id` / `initial_effort_id` (if advertised by the harness)
+    /// right after `session/new`.
+    pub fn connect_with_transport_and_prefs<T>(
+        transport: T,
+        worktree_path: PathBuf,
+        initial_mode: PermissionMode,
+        initial_model_id: Option<String>,
+        initial_effort_id: Option<String>,
+        event_tx: mpsc::UnboundedSender<AcpEvent>,
+    ) -> Self
+    where
+        T: ConnectTo<Client> + Send + 'static,
+    {
         Self::connect_transport(
             transport,
             worktree_path,
             initial_mode,
+            initial_model_id,
+            initial_effort_id,
             event_tx,
             None,
             Arc::new(Mutex::new(Vec::new())),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connect_transport<T>(
         transport: T,
         worktree_path: PathBuf,
         initial_mode: PermissionMode,
+        initial_model_id: Option<String>,
+        initial_effort_id: Option<String>,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
         child: Option<Child>,
         stderr_tail: Arc<Mutex<Vec<String>>>,
@@ -322,6 +360,9 @@ impl AcpSessionHandle {
                         .modes
                         .map(|m| m.available_modes)
                         .unwrap_or_default();
+                    let mut config_options = map_config_options(
+                        new_session_resp.config_options.as_deref().unwrap_or(&[]),
+                    );
 
                     // If the agent advertises standard ACP session modes, synchronize our
                     // initial PermissionMode best-effort.
@@ -339,10 +380,55 @@ impl AcpSessionHandle {
                             .await;
                     }
 
+                    // If the user previously selected a model for this session and the harness
+                    // advertises it, restore it via standard ACP `session/set_config_option`.
+                    if let Some(preferred_model) = initial_model_id
+                        && let Some(model_opt) = config_options
+                            .iter()
+                            .find(|opt| opt.category == SessionConfigCategory::Model)
+                        && model_opt.current_value != preferred_model
+                        && model_opt.choices.iter().any(|c| c.value == preferred_model)
+                    {
+                        let req = SetSessionConfigOptionRequest::new(
+                            acp_session_id.clone(),
+                            SessionConfigId::new(model_opt.id.clone()),
+                            SessionConfigOptionValue::ValueId {
+                                value: SessionConfigValueId::new(preferred_model),
+                            },
+                        );
+                        if let Ok(resp) = connection.send_request(req).block_task().await {
+                            config_options = map_config_options(&resp.config_options);
+                        }
+                    }
+
+                    // Restore any previously selected effort / thought level (after model
+                    // restoration, since available effort choices can depend on the model).
+                    if let Some(preferred_effort) = initial_effort_id
+                        && let Some(effort_opt) = config_options
+                            .iter()
+                            .find(|opt| opt.category == SessionConfigCategory::ThoughtLevel)
+                        && effort_opt.current_value != preferred_effort
+                        && effort_opt.choices.iter().any(|c| c.value == preferred_effort)
+                    {
+                        let req = SetSessionConfigOptionRequest::new(
+                            acp_session_id.clone(),
+                            SessionConfigId::new(effort_opt.id.clone()),
+                            SessionConfigOptionValue::ValueId {
+                                value: SessionConfigValueId::new(preferred_effort),
+                            },
+                        );
+                        if let Ok(resp) = connection.send_request(req).block_task().await {
+                            config_options = map_config_options(&resp.config_options);
+                        }
+                    }
+
                     let _ = conn_tx.send(AcpEvent::Initialized {
                         acp_session_id: acp_session_id.to_string(),
                         agent_name,
                     });
+                    if !config_options.is_empty() {
+                        let _ = conn_tx.send(AcpEvent::ConfigOptionsUpdated(config_options));
+                    }
 
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
@@ -356,6 +442,26 @@ impl AcpSessionHandle {
                                         ))
                                         .block_task()
                                         .await;
+                                }
+                            }
+                            AcpCommand::SetConfigOption { config_id, value } => {
+                                let req = SetSessionConfigOptionRequest::new(
+                                    acp_session_id.clone(),
+                                    SessionConfigId::new(config_id),
+                                    SessionConfigOptionValue::ValueId {
+                                        value: SessionConfigValueId::new(value),
+                                    },
+                                );
+                                match connection.send_request(req).block_task().await {
+                                    Ok(resp) => {
+                                        let mapped = map_config_options(&resp.config_options);
+                                        let _ = conn_tx.send(AcpEvent::ConfigOptionsUpdated(mapped));
+                                    }
+                                    Err(err) => {
+                                        let _ = conn_tx.send(AcpEvent::Error(format!(
+                                            "Failed to update ACP config option: {err}"
+                                        )));
+                                    }
                                 }
                             }
                             AcpCommand::Prompt { text } => {
@@ -409,6 +515,25 @@ impl AcpSessionHandle {
                                                             ))
                                                             .on_receiving_result(async move |_| Ok(()));
                                                     }
+                                                }
+                                                Some(AcpCommand::SetConfigOption { config_id, value }) => {
+                                                    let tx_for_resp = conn_tx.clone();
+                                                    let req = SetSessionConfigOptionRequest::new(
+                                                        acp_session_id.clone(),
+                                                        SessionConfigId::new(config_id),
+                                                        SessionConfigOptionValue::ValueId {
+                                                            value: SessionConfigValueId::new(value),
+                                                        },
+                                                    );
+                                                    let _ = connection
+                                                        .prepare_request(req)
+                                                        .on_receiving_result(async move |res| {
+                                                            if let Ok(resp) = res {
+                                                                let mapped = map_config_options(&resp.config_options);
+                                                                let _ = tx_for_resp.send(AcpEvent::ConfigOptionsUpdated(mapped));
+                                                            }
+                                                            Ok(())
+                                                        });
                                                 }
                                                 Some(AcpCommand::Shutdown) | None => {
                                                     let _ = connection.send_notification(
@@ -466,6 +591,12 @@ impl AcpSessionHandle {
             *guard = mode;
         }
         let _ = self.cmd_tx.send(AcpCommand::SetMode(mode));
+    }
+
+    pub fn set_config_option(&self, config_id: String, value: String) -> Result<(), AcpError> {
+        self.cmd_tx
+            .send(AcpCommand::SetConfigOption { config_id, value })
+            .map_err(|_| AcpError::SessionClosed)
     }
 
     pub fn send_prompt(&self, text: String) -> Result<(), AcpError> {
@@ -666,7 +797,105 @@ fn handle_session_update(
             }
             let _ = tx.send(AcpEvent::ToolCallUpserted(item));
         }
+        SessionUpdate::ConfigOptionUpdate(upd) => {
+            let mapped = map_config_options(&upd.config_options);
+            let _ = tx.send(AcpEvent::ConfigOptionsUpdated(mapped));
+        }
         _ => {}
+    }
+}
+
+fn map_config_options(options: &[SessionConfigOption]) -> Vec<SessionSelectOption> {
+    options
+        .iter()
+        .filter_map(|opt| {
+            let SessionConfigKind::Select(select) = &opt.kind else {
+                return None;
+            };
+            let id = opt.id.to_string();
+            let category = classify_config_category(opt.category.as_ref(), &id, &opt.name);
+            let choices = match &select.options {
+                SessionConfigSelectOptions::Ungrouped(items) => items
+                    .iter()
+                    .map(|item| SessionConfigChoice {
+                        value: item.value.to_string(),
+                        name: item.name.clone(),
+                        description: item.description.clone(),
+                        group: None,
+                    })
+                    .collect(),
+                SessionConfigSelectOptions::Grouped(groups) => groups
+                    .iter()
+                    .flat_map(|g| {
+                        g.options.iter().map(|item| SessionConfigChoice {
+                            value: item.value.to_string(),
+                            name: item.name.clone(),
+                            description: item.description.clone(),
+                            group: Some(g.name.clone()),
+                        })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Some(SessionSelectOption {
+                id,
+                name: opt.name.clone(),
+                description: opt.description.clone(),
+                category,
+                current_value: select.current_value.to_string(),
+                choices,
+            })
+        })
+        .collect()
+}
+
+fn classify_config_category(
+    cat: Option<&SessionConfigOptionCategory>,
+    id: &str,
+    name: &str,
+) -> SessionConfigCategory {
+    if let Some(cat) = cat {
+        match cat {
+            SessionConfigOptionCategory::Model => return SessionConfigCategory::Model,
+            SessionConfigOptionCategory::ThoughtLevel => return SessionConfigCategory::ThoughtLevel,
+            SessionConfigOptionCategory::Speed => return SessionConfigCategory::Speed,
+            SessionConfigOptionCategory::Mode => return SessionConfigCategory::Mode,
+            SessionConfigOptionCategory::Other(other) => {
+                let low = other.to_ascii_lowercase();
+                if low.contains("model") {
+                    return SessionConfigCategory::Model;
+                }
+                if low.contains("thought")
+                    || low.contains("think")
+                    || low.contains("reason")
+                    || low.contains("effort")
+                {
+                    return SessionConfigCategory::ThoughtLevel;
+                }
+                return SessionConfigCategory::Other(other.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let id_low = id.to_ascii_lowercase();
+    let name_low = name.to_ascii_lowercase();
+    if id_low == "model" || id_low.contains("model") || name_low == "model" {
+        SessionConfigCategory::Model
+    } else if id_low.contains("thought")
+        || id_low.contains("think")
+        || id_low.contains("reason")
+        || id_low.contains("effort")
+        || name_low.contains("thought")
+        || name_low.contains("thinking")
+        || name_low.contains("reasoning")
+        || name_low.contains("effort")
+    {
+        SessionConfigCategory::ThoughtLevel
+    } else if id_low == "mode" || name_low == "mode" {
+        SessionConfigCategory::Mode
+    } else {
+        SessionConfigCategory::Other(id.to_string())
     }
 }
 
@@ -1600,5 +1829,140 @@ mod tests {
         .await;
         assert!(!timeout_res.ok);
         assert!(timeout_res.message.contains("Timed out"));
+    }
+
+    #[tokio::test]
+    async fn acp_client_exposes_restores_and_switches_models_and_effort_via_config_options() {
+        use agent_client_protocol::v1::schema::{
+            SessionConfigSelect, SessionConfigSelectOption, SetSessionConfigOptionResponse,
+        };
+
+        let (client_ch, agent_ch) = Channel::duplex();
+        let current_model = Arc::new(Mutex::new("gemini-2.5-flash".to_string()));
+        let current_effort = Arc::new(Mutex::new("medium".to_string()));
+        let model_for_new = current_model.clone();
+        let effort_for_new = current_effort.clone();
+        let model_for_set = current_model.clone();
+        let effort_for_set = current_effort.clone();
+
+        let make_options = |active_model: &str, active_effort: &str| {
+            let model_select = SessionConfigSelect::new(
+                SessionConfigValueId::new(active_model),
+                SessionConfigSelectOptions::Ungrouped(vec![
+                    SessionConfigSelectOption::new("gemini-2.5-flash", "Gemini 2.5 Flash"),
+                    SessionConfigSelectOption::new("gemini-2.5-pro", "Gemini 2.5 Pro"),
+                    SessionConfigSelectOption::new("claude-sonnet-4", "Claude Sonnet 4"),
+                ]),
+            );
+            let effort_select = SessionConfigSelect::new(
+                SessionConfigValueId::new(active_effort),
+                SessionConfigSelectOptions::Ungrouped(vec![
+                    SessionConfigSelectOption::new("low", "Low"),
+                    SessionConfigSelectOption::new("medium", "Medium"),
+                    SessionConfigSelectOption::new("high", "High"),
+                ]),
+            );
+            vec![
+                SessionConfigOption::new("model", "Model", SessionConfigKind::Select(model_select))
+                    .category(SessionConfigOptionCategory::Model),
+                SessionConfigOption::new(
+                    "effort",
+                    "Reasoning Effort",
+                    SessionConfigKind::Select(effort_select),
+                )
+                .category(SessionConfigOptionCategory::ThoughtLevel),
+            ]
+        };
+
+        tokio::spawn(async move {
+            let _ = Agent
+                .v1()
+                .name("model-mock-agent")
+                .on_receive_request(
+                    async move |req: InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            InitializeResponse::new(req.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, _cx| {
+                        let m = model_for_new.lock().unwrap().clone();
+                        let e = effort_for_new.lock().unwrap().clone();
+                        responder.respond(
+                            NewSessionResponse::new(SessionId::new("sess-models"))
+                                .config_options(make_options(&m, &e)),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionConfigOptionRequest, responder, _cx| {
+                        if let SessionConfigOptionValue::ValueId { value } = req.value {
+                            match req.config_id.to_string().as_str() {
+                                "model" => *model_for_set.lock().unwrap() = value.to_string(),
+                                "effort" => *effort_for_set.lock().unwrap() = value.to_string(),
+                                _ => {}
+                            }
+                        }
+                        let m = model_for_set.lock().unwrap().clone();
+                        let e = effort_for_set.lock().unwrap().clone();
+                        responder.respond(SetSessionConfigOptionResponse::new(make_options(&m, &e)))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Ask client to restore both `gemini-2.5-pro` and `high` effort automatically.
+        let handle = AcpSessionHandle::connect_with_transport_and_prefs(
+            client_ch,
+            PathBuf::from("/tmp"),
+            PermissionMode::Edit,
+            Some("gemini-2.5-pro".to_string()),
+            Some("high".to_string()),
+            tx,
+        );
+
+        let mut initial_opts = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if let AcpEvent::ConfigOptionsUpdated(opts) = ev {
+                initial_opts = Some(opts);
+                break;
+            }
+        }
+        let opts = initial_opts.expect("should emit config options after init");
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].category, SessionConfigCategory::Model);
+        assert_eq!(opts[0].current_value, "gemini-2.5-pro");
+        assert_eq!(opts[1].category, SessionConfigCategory::ThoughtLevel);
+        assert_eq!(opts[1].current_value, "high");
+        assert_eq!(opts[1].current_choice_name(), "High");
+
+        // Now live-switch effort to Low.
+        handle
+            .set_config_option("effort".to_string(), "low".to_string())
+            .unwrap();
+
+        let switched_ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match switched_ev {
+            AcpEvent::ConfigOptionsUpdated(updated) => {
+                assert_eq!(updated[1].current_value, "low");
+                assert_eq!(updated[1].current_choice_name(), "Low");
+            }
+            other => panic!("expected ConfigOptionsUpdated, got {other:?}"),
+        }
+
+        handle.shutdown();
     }
 }

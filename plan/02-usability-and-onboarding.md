@@ -116,3 +116,19 @@
 - [ ] Press `⌘K`, filter by typing a few characters, navigate with `↑`/`↓`, and trigger actions (switch agent, toggle diff, open settings) purely via keyboard.
 - [ ] Rename an active agent session, quit (`⌘Q`), and relaunch — verify the new name persisted in SQLite.
 - [ ] Trigger a prompt in `Edit` mode, switch focus to another macOS app, and confirm a native macOS notification arrives when approval is needed or the turn finishes (and verify disabling notifications in Settings silences them).
+
+---
+
+## Step 2.7: Standard ACP Model & Config Option Selection
+
+**Goal:** Let users pick which AI model (and optional reasoning/thought level) each agent session uses via standard ACP v1 `SessionConfigOption`s—with zero harness-specific code.
+
+**Deliverables:**
+- Add `SessionSelectOption`, `SessionConfigChoice`, `SessionConfigCategory`, and `HostClient::{connect_session, list_session_config_options, set_session_config_option}` in `orchestrator-protocol`, plus `model_id` / `model_name` on `AgentSessionSummary`.
+- Read `NewSessionResponse.config_options` and `SessionUpdate::ConfigOptionUpdate` in `orchestrator-acp`, send `SetSessionConfigOptionRequest` on live switches, and automatically restore any saved `model_id` upon session startup (with in-memory mock ACP tests).
+- Persist per-session `model_id` / `model_name` in SQLite (`orchestrator-host`) and eagerly connect the ACP session when selecting an agent worktree so available models populate before the first prompt.
+- Add a compact **Model `<select>` dropdown** (plus **Thought Level** dropdown when advertised by the harness) inside the composer bar next to the Permission selector, and add **Switch Model** commands to `⌘K`.
+
+**Human Testing Checkpoint:**
+- [ ] Select an agent worktree and wait ~1s for ACP session warm-up — verify the **Model** selector in the composer bar populates with the models advertised by Antigravity CLI (`agy acp`).
+- [ ] Switch models via the composer dropdown (or `⌘K`), send a prompt, quit (`⌘Q`), and relaunch — verify your chosen model persisted and re-applies cleanly.

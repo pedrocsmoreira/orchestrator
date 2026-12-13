@@ -62,6 +62,10 @@ impl Database {
                 worktree_path TEXT NOT NULL,
                 harness_id TEXT NOT NULL,
                 harness_name TEXT NOT NULL,
+                model_id TEXT,
+                model_name TEXT,
+                effort_id TEXT,
+                effort_name TEXT,
                 permission_mode TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
@@ -91,6 +95,12 @@ impl Database {
             ",
         )
         .map_err(|err| ProtocolError::Internal(format!("SQLite schema init failed: {err}")))?;
+
+        // Backwards-compatible migrations for existing local SQLite databases.
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN model_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN model_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort_name TEXT", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -169,7 +179,7 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, project_id, name, branch, base_branch, worktree_path,
-                            harness_id, harness_name, permission_mode
+                            harness_id, harness_name, model_id, model_name, effort_id, effort_name, permission_mode
                      FROM sessions ORDER BY created_at ASC",
                 )
                 .map_err(db_err)?;
@@ -184,7 +194,11 @@ impl Database {
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, String>(12)?,
                     ))
                 })
                 .map_err(db_err)?;
@@ -199,6 +213,10 @@ impl Database {
                     worktree_path,
                     harness_id,
                     harness_name,
+                    model_id,
+                    model_name,
+                    effort_id,
+                    effort_name,
                     perm_str,
                 ) = item.map_err(db_err)?;
                 if let (Ok(sid), Ok(pid)) = (Uuid::parse_str(&id_str), Uuid::parse_str(&proj_str)) {
@@ -211,6 +229,10 @@ impl Database {
                         worktree_path: PathBuf::from(worktree_path),
                         harness_id,
                         harness_name,
+                        model_id,
+                        model_name,
+                        effort_id,
+                        effort_name,
                         status: AgentStatus::Idle,
                         permission_mode: parse_permission_mode(&perm_str),
                         is_dirty: false,
@@ -351,8 +373,8 @@ impl Database {
             .map_err(|_| ProtocolError::Internal("SQLite lock poisoned".to_string()))?;
         conn.execute(
             "INSERT OR REPLACE INTO sessions
-             (id, project_id, name, branch, base_branch, worktree_path, harness_id, harness_name, permission_mode, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, project_id, name, branch, base_branch, worktree_path, harness_id, harness_name, model_id, model_name, effort_id, effort_name, permission_mode, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 session.id.to_string(),
                 session.project_id.to_string(),
@@ -362,6 +384,10 @@ impl Database {
                 session.worktree_path.to_string_lossy().to_string(),
                 session.harness_id,
                 session.harness_name,
+                session.model_id,
+                session.model_name,
+                session.effort_id,
+                session.effort_name,
                 format_permission_mode(session.permission_mode),
                 now_millis(),
             ],
@@ -412,6 +438,42 @@ impl Database {
         conn.execute(
             "UPDATE sessions SET name = ?1 WHERE id = ?2",
             params![new_name, session_id.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn update_session_model(
+        &self,
+        session_id: AgentSessionId,
+        model_id: Option<&str>,
+        model_name: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ProtocolError::Internal("SQLite lock poisoned".to_string()))?;
+        conn.execute(
+            "UPDATE sessions SET model_id = ?1, model_name = ?2 WHERE id = ?3",
+            params![model_id, model_name, session_id.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn update_session_effort(
+        &self,
+        session_id: AgentSessionId,
+        effort_id: Option<&str>,
+        effort_name: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ProtocolError::Internal("SQLite lock poisoned".to_string()))?;
+        conn.execute(
+            "UPDATE sessions SET effort_id = ?1, effort_name = ?2 WHERE id = ?3",
+            params![effort_id, effort_name, session_id.to_string()],
         )
         .map_err(db_err)?;
         Ok(())
