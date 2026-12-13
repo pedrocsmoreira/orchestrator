@@ -543,6 +543,14 @@ impl OrchestratorShell {
         cx.notify();
     }
 
+    fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.active_session_id = None;
+        self.permission_menu_open = false;
+        self.selected_diff_file = None;
+        self.active_diff = DiffBundle::default();
+        cx.notify();
+    }
+
     fn ensure_terminal_for_session(
         &mut self,
         session_id: AgentSessionId,
@@ -1068,6 +1076,7 @@ impl OrchestratorShell {
             .unwrap_or("zsh")
             .to_string();
 
+        let has_active_session = self.active_session_id.is_some();
         let sidebar_open = self.sidebar_open;
         let diff_open = self.diff_open;
         let terminal_open = self.terminal_open;
@@ -1076,6 +1085,7 @@ impl OrchestratorShell {
         let term_label = self.config.external_tools.terminal_preset.label();
 
         let view_for_sidebar = cx.entity();
+        let view_for_home = cx.entity();
         let view_for_ide = cx.entity();
         let view_for_ext_term = cx.entity();
         let view_for_diff = cx.entity();
@@ -1134,9 +1144,31 @@ impl OrchestratorShell {
                     ))
                     .child(
                         div()
+                            .id("header-home-btn")
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded_sm()
+                            .cursor_pointer()
                             .text_size(px(13.0))
                             .text_color(theme.text_primary)
-                            .child("Orchestrator"),
+                            .bg(if !has_active_session {
+                                theme.bg_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(move |s| {
+                                if !has_active_session {
+                                    s
+                                } else {
+                                    s.bg(theme.bg_hover)
+                                }
+                            })
+                            .child("Orchestrator")
+                            .on_click(move |_, _, cx| {
+                                view_for_home.update(cx, |this, cx| {
+                                    this.go_home(cx);
+                                });
+                            }),
                     )
                     .child(tag(
                         format!("{} • {}", self.host_info.name, shell_name),
@@ -1166,68 +1198,70 @@ impl OrchestratorShell {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(icon_button(
-                        "open-ide-btn",
-                        ICON_CODE,
-                        ide_label,
-                        false,
-                        &theme,
-                        move |_, cx| {
-                            view_for_ide.update(cx, |this, cx| {
-                                this.launch_ide_for_active(cx);
-                            });
-                        },
-                    ))
-                    .child(icon_button(
-                        "open-ext-term-btn",
-                        ICON_EXTERNAL_TERMINAL,
-                        format!("Open in External Terminal ({term_label})"),
-                        false,
-                        &theme,
-                        move |_, cx| {
-                            view_for_ext_term.update(cx, |this, cx| {
-                                this.launch_external_terminal_for_active(cx);
-                            });
-                        },
-                    ))
-                    .child(
-                        div()
-                            .mx(px(4.0))
-                            .w(px(1.0))
-                            .h(px(16.0))
-                            .bg(theme.border_subtle),
-                    )
-                    .child(icon_button(
-                        "toggle-diff-btn",
-                        ICON_DIFF,
-                        "Toggle Diff Review (⌘⇧D)",
-                        diff_open,
-                        &theme,
-                        move |_, cx| {
-                            view_for_diff.update(cx, |this, cx| {
-                                this.diff_open = !this.diff_open;
-                                cx.notify();
-                            });
-                        },
-                    ))
-                    .child(icon_button(
-                        "toggle-term-btn",
-                        ICON_TERMINAL_PANEL,
-                        "Toggle Embedded Terminal (⌘J)",
-                        terminal_open,
-                        &theme,
-                        move |_, cx| {
-                            view_for_term.update(cx, |this, cx| {
-                                this.terminal_open = !this.terminal_open;
-                                if this.terminal_open
-                                    && let Some(sid) = this.active_session_id
-                                {
-                                    this.ensure_terminal_for_session(sid, cx);
-                                }
-                                cx.notify();
-                            });
-                        },
-                    ))
+                    .when(has_active_session, |el| {
+                        el.child(icon_button(
+                            "open-ide-btn",
+                            ICON_CODE,
+                            ide_label,
+                            false,
+                            &theme,
+                            move |_, cx| {
+                                view_for_ide.update(cx, |this, cx| {
+                                    this.launch_ide_for_active(cx);
+                                });
+                            },
+                        ))
+                        .child(icon_button(
+                            "open-ext-term-btn",
+                            ICON_EXTERNAL_TERMINAL,
+                            format!("Open in External Terminal ({term_label})"),
+                            false,
+                            &theme,
+                            move |_, cx| {
+                                view_for_ext_term.update(cx, |this, cx| {
+                                    this.launch_external_terminal_for_active(cx);
+                                });
+                            },
+                        ))
+                        .child(
+                            div()
+                                .mx(px(4.0))
+                                .w(px(1.0))
+                                .h(px(16.0))
+                                .bg(theme.border_subtle),
+                        )
+                        .child(icon_button(
+                            "toggle-diff-btn",
+                            ICON_DIFF,
+                            "Toggle Diff Review (⌘⇧D)",
+                            diff_open,
+                            &theme,
+                            move |_, cx| {
+                                view_for_diff.update(cx, |this, cx| {
+                                    this.diff_open = !this.diff_open;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(icon_button(
+                            "toggle-term-btn",
+                            ICON_TERMINAL_PANEL,
+                            "Toggle Embedded Terminal (⌘J)",
+                            terminal_open,
+                            &theme,
+                            move |_, cx| {
+                                view_for_term.update(cx, |this, cx| {
+                                    this.terminal_open = !this.terminal_open;
+                                    if this.terminal_open
+                                        && let Some(sid) = this.active_session_id
+                                    {
+                                        this.ensure_terminal_for_session(sid, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    })
                     .child(icon_button(
                         "settings-btn",
                         ICON_SETTINGS,
@@ -1631,6 +1665,480 @@ impl OrchestratorShell {
                             view_refresh.update(cx, |this, cx| this.refresh_worktrees(cx));
                         },
                     )),
+            )
+    }
+
+    fn render_workspace_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let has_projects = !self.projects.is_empty();
+        let default_harness_name = self
+            .config
+            .default_harness()
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| "ACP Harness".to_string());
+        let repo_count = self.projects.len();
+        let agent_count = self.sessions.len();
+
+        let view_add_repo = cx.entity();
+        let view_new_agent = cx.entity();
+        let view_empty_add_repo = cx.entity();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme.bg_app)
+            .when_some(self.notice.clone(), |el, notice| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(6.0))
+                        .bg(if notice.is_error {
+                            theme.diff_del_bg
+                        } else {
+                            theme.accent_soft
+                        })
+                        .border_b_1()
+                        .border_color(if notice.is_error {
+                            theme.status_error
+                        } else {
+                            theme.border_default
+                        })
+                        .text_size(px(12.0))
+                        .text_color(if notice.is_error {
+                            theme.diff_del_text
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(notice.message),
+                )
+            })
+            .child(
+                div()
+                    .id("workspace-home-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(24.0))
+                            .w_full()
+                            .max_w(px(900.0))
+                            .mx_auto()
+                            .px(px(32.0))
+                            .py(px(28.0))
+                            .child(
+                                // Workspace Home Header
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(20.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child("Workspace Home"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!(
+                                                        "{default_harness_name} • {} {} • {} {}",
+                                                        repo_count,
+                                                        if repo_count == 1 {
+                                                            "repository"
+                                                        } else {
+                                                            "repositories"
+                                                        },
+                                                        agent_count,
+                                                        if agent_count == 1 {
+                                                            "agent worktree"
+                                                        } else {
+                                                            "agent worktrees"
+                                                        }
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(button(
+                                                "home-add-repo-btn",
+                                                "+ Add Repository",
+                                                if has_projects {
+                                                    ButtonVariant::Secondary
+                                                } else {
+                                                    ButtonVariant::Primary
+                                                },
+                                                ButtonSize::Md,
+                                                &theme,
+                                                move |window, cx| {
+                                                    view_add_repo.update(cx, |this, cx| {
+                                                        this.open_add_project_modal(window, cx);
+                                                    });
+                                                },
+                                            ))
+                                            .when(has_projects, |el| {
+                                                el.child(button(
+                                                    "home-new-agent-btn",
+                                                    "+ New Agent",
+                                                    ButtonVariant::Primary,
+                                                    ButtonSize::Md,
+                                                    &theme,
+                                                    move |window, cx| {
+                                                        view_new_agent.update(cx, |this, cx| {
+                                                            this.open_new_agent_modal(
+                                                                None, window, cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                            }),
+                                    ),
+                            )
+                            .child(if !has_projects {
+                                // Clean Empty State when no repos are registered yet
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(12.0))
+                                    .p(px(36.0))
+                                    .rounded_lg()
+                                    .bg(theme.bg_panel)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Add your first Git repository"),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(460.0))
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Register a local Git repository to spin up isolated per-agent worktrees with built-in ACP chat, diff review, and embedded terminal."),
+                                    )
+                                    .child(
+                                        div().pt(px(4.0)).child(button(
+                                            "home-empty-add-repo-btn",
+                                            "+ Add Repository",
+                                            ButtonVariant::Primary,
+                                            ButtonSize::Md,
+                                            &theme,
+                                            move |window, cx| {
+                                                view_empty_add_repo.update(cx, |this, cx| {
+                                                    this.open_add_project_modal(window, cx);
+                                                });
+                                            },
+                                        )),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                // Repository cards with their agent worktrees
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .children(self.projects.iter().map(|project| {
+                                        let project_id = project.id;
+                                        let project_sessions: Vec<AgentSessionSummary> = self
+                                            .sessions
+                                            .iter()
+                                            .filter(|s| s.project_id == project_id)
+                                            .cloned()
+                                            .collect();
+                                        let view_new_agent_repo = cx.entity();
+
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.0))
+                                            .p(px(16.0))
+                                            .rounded_lg()
+                                            .bg(theme.bg_panel)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .child(
+                                                // Repo Card Header
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(3.0))
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(8.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(14.0))
+                                                                            .text_color(
+                                                                                theme.text_primary,
+                                                                            )
+                                                                            .child(
+                                                                                project
+                                                                                    .name
+                                                                                    .clone(),
+                                                                            ),
+                                                                    )
+                                                                    .child(tag(
+                                                                        project
+                                                                            .default_branch
+                                                                            .clone(),
+                                                                        theme.bg_elevated,
+                                                                        theme.text_secondary,
+                                                                        theme.border_default,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(
+                                                                        project
+                                                                            .root_path
+                                                                            .display()
+                                                                            .to_string(),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(button(
+                                                        SharedString::from(format!(
+                                                            "home-repo-new-agent-{}",
+                                                            project_id
+                                                        )),
+                                                        "+ New Agent",
+                                                        ButtonVariant::Secondary,
+                                                        ButtonSize::Sm,
+                                                        &theme,
+                                                        move |window, cx| {
+                                                            view_new_agent_repo.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.open_new_agent_modal(
+                                                                        Some(project_id),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(if project_sessions.is_empty() {
+                                                div()
+                                                    .px(px(12.0))
+                                                    .py(px(10.0))
+                                                    .rounded_md()
+                                                    .bg(theme.bg_app)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("No agent worktrees yet — click + New Agent to create one.")
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.0))
+                                                    .children(project_sessions.into_iter().map(
+                                                        |session| {
+                                                            let sid = session.id;
+                                                            let view_select = cx.entity();
+                                                            let needs_approval = session.status
+                                                                == AgentStatus::AwaitingPermission;
+                                                            let dot_color = match session.status {
+                                                                AgentStatus::Idle => {
+                                                                    theme.status_idle
+                                                                }
+                                                                AgentStatus::Running => {
+                                                                    theme.status_running
+                                                                }
+                                                                AgentStatus::AwaitingPermission => {
+                                                                    theme.status_attention
+                                                                }
+                                                                AgentStatus::Error => {
+                                                                    theme.status_error
+                                                                }
+                                                            };
+
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "home-agent-card-{sid}"
+                                                                )))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(12.0))
+                                                                .px(px(12.0))
+                                                                .py(px(10.0))
+                                                                .rounded_md()
+                                                                .cursor_pointer()
+                                                                .bg(theme.bg_app)
+                                                                .border_1()
+                                                                .border_color(theme.border_subtle)
+                                                                .hover(move |s| {
+                                                                    s.bg(theme.bg_hover)
+                                                                        .border_color(
+                                                                            theme.border_default,
+                                                                        )
+                                                                })
+                                                                .on_click(move |_, _, cx| {
+                                                                    view_select.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.select_session(
+                                                                                sid, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(10.0))
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .size(px(8.0))
+                                                                                .rounded_full()
+                                                                                .bg(dot_color),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .flex_col()
+                                                                                .gap(px(2.0))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_size(
+                                                                                            px(13.0),
+                                                                                        )
+                                                                                        .text_color(
+                                                                                            theme.text_primary,
+                                                                                        )
+                                                                                        .child(
+                                                                                            session
+                                                                                                .name
+                                                                                                .clone(),
+                                                                                        ),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_size(
+                                                                                            px(11.0),
+                                                                                        )
+                                                                                        .text_color(
+                                                                                            theme.text_muted,
+                                                                                        )
+                                                                                        .child(
+                                                                                            format!(
+                                                                                                "{} • {}",
+                                                                                                session.branch,
+                                                                                                session.harness_name
+                                                                                            ),
+                                                                                        ),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .when(
+                                                                            needs_approval,
+                                                                            |el| {
+                                                                                el.child(tag(
+                                                                                    "Approval",
+                                                                                    theme.bg_elevated,
+                                                                                    theme.status_attention,
+                                                                                    theme.status_attention,
+                                                                                ))
+                                                                            },
+                                                                        )
+                                                                        .when(
+                                                                            !needs_approval
+                                                                                && session.status
+                                                                                    == AgentStatus::Running,
+                                                                            |el| {
+                                                                                el.child(tag(
+                                                                                    "Running",
+                                                                                    theme.diff_add_bg,
+                                                                                    theme.diff_add_text,
+                                                                                    theme.status_running,
+                                                                                ))
+                                                                            },
+                                                                        )
+                                                                        .when(
+                                                                            session.worktree_missing,
+                                                                            |el| {
+                                                                                el.child(tag(
+                                                                                    "Missing",
+                                                                                    theme.diff_del_bg,
+                                                                                    theme.diff_del_text,
+                                                                                    theme.status_error,
+                                                                                ))
+                                                                            },
+                                                                        )
+                                                                        .when(
+                                                                            session.is_dirty,
+                                                                            |el| {
+                                                                                el.child(
+                                                                                    div()
+                                                                                        .text_size(px(11.0))
+                                                                                        .text_color(theme.status_attention)
+                                                                                        .child(format!(
+                                                                                            "• {} mod",
+                                                                                            session.changed_files
+                                                                                        )),
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .child(mode_badge(
+                                                                            session.permission_mode,
+                                                                            &theme,
+                                                                        )),
+                                                                )
+                                                        },
+                                                    ))
+                                                    .into_any_element()
+                                            })
+                                    }))
+                                    .into_any_element()
+                            }),
+                    ),
             )
     }
 
@@ -3605,6 +4113,8 @@ impl Render for OrchestratorShell {
                 .into_any_element();
         }
 
+        let has_active_session = self.active_session_id.is_some();
+
         div()
             .relative()
             .flex()
@@ -3633,7 +4143,7 @@ impl Render for OrchestratorShell {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(self.render_header(cx))
             .child(
-                // Main horizontal split: Sidebar | (Workspace + Terminal Drawer) | Diff Review
+                // Main horizontal split: Sidebar | (Workspace Home OR Active Workspace + Terminal) | Diff Review
                 div()
                     .flex()
                     .flex_row()
@@ -3649,8 +4159,8 @@ impl Render for OrchestratorShell {
                             ),
                         )
                     })
-                    .child(
-                        // Center column: Agent Workspace + collapsible Bottom Terminal Drawer
+                    .child(if has_active_session {
+                        // Active Agent Workspace + collapsible Bottom Terminal Drawer
                         div()
                             .flex()
                             .flex_col()
@@ -3661,9 +4171,13 @@ impl Render for OrchestratorShell {
                             .when(self.terminal_open, |el| {
                                 el.child(self.render_horizontal_resize_handle(cx))
                                     .child(self.render_terminal_drawer(cx))
-                            }),
-                    )
-                    .when(self.diff_open, |el| {
+                            })
+                            .into_any_element()
+                    } else {
+                        // Clean Workspace Home (no dead composer, terminal drawer, or diff panel)
+                        self.render_workspace_home(cx).into_any_element()
+                    })
+                    .when(has_active_session && self.diff_open, |el| {
                         el.child(self.render_vertical_resize_handle(
                             "diff-resize-handle",
                             ResizeTarget::DiffPanel,
