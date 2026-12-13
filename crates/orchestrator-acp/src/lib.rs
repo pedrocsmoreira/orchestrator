@@ -11,11 +11,12 @@ use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo};
 use async_process::{Child, Command, Stdio};
 use futures::AsyncBufReadExt;
 use orchestrator_protocol::{
-    HarnessConfig, PermissionChoice, PermissionMode, ToolCallItem, ToolCallState,
+    HarnessConfig, HarnessTestResult, PermissionChoice, PermissionMode, ToolCallItem, ToolCallState,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -807,6 +808,248 @@ fn format_stop_reason(reason: StopReason) -> String {
     }
 }
 
+/// Spawns the configured ACP harness, runs a real ACP v1 `initialize` handshake
+/// with an 8-second timeout, and cleanly terminates the subprocess.
+pub async fn test_harness_connection(harness: &HarnessConfig) -> HarnessTestResult {
+    test_harness_connection_with_timeout(harness, Duration::from_secs(8)).await
+}
+
+/// Same as [`test_harness_connection`], with a caller-specified timeout.
+pub async fn test_harness_connection_with_timeout(
+    harness: &HarnessConfig,
+    timeout: Duration,
+) -> HarnessTestResult {
+    let started = Instant::now();
+    let trimmed_cmd = harness.command.trim();
+    if trimmed_cmd.is_empty() {
+        return HarnessTestResult {
+            ok: false,
+            resolved_path: None,
+            agent_name: None,
+            agent_version: None,
+            protocol_version: None,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message: "Executable command is empty.".to_string(),
+        };
+    }
+
+    let Some(resolved) = resolve_harness_command(trimmed_cmd) else {
+        return HarnessTestResult {
+            ok: false,
+            resolved_path: None,
+            agent_name: None,
+            agent_version: None,
+            protocol_version: None,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message: format!(
+                "Command `{trimmed_cmd}` not found on PATH or standard user bin directories."
+            ),
+        };
+    };
+
+    let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+    let mut cmd = Command::new(&resolved);
+    cmd.args(&harness.args)
+        .envs(&harness.env)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return HarnessTestResult {
+                ok: false,
+                resolved_path: Some(resolved),
+                agent_name: None,
+                agent_version: None,
+                protocol_version: None,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                message: format!("Failed to spawn `{trimmed_cmd}`: {err}"),
+            };
+        }
+    };
+
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        return HarnessTestResult {
+            ok: false,
+            resolved_path: Some(resolved),
+            agent_name: None,
+            agent_version: None,
+            protocol_version: None,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message: "Spawned ACP harness did not expose stdin.".to_string(),
+        };
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return HarnessTestResult {
+            ok: false,
+            resolved_path: Some(resolved),
+            agent_name: None,
+            agent_version: None,
+            protocol_version: None,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message: "Spawned ACP harness did not expose stdout.".to_string(),
+        };
+    };
+    let stderr = child.stderr.take();
+    let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    if let Some(stderr) = stderr {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            let mut reader = futures::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line).await {
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end().to_string();
+                if !trimmed.is_empty()
+                    && let Ok(mut guard) = tail.lock()
+                {
+                    guard.push(trimmed);
+                    if guard.len() > 8 {
+                        guard.remove(0);
+                    }
+                }
+                line.clear();
+            }
+        });
+    }
+
+    let transport = ByteStreams::new(stdin, stdout);
+    let mut result = test_harness_connection_with_transport(
+        transport,
+        timeout,
+        Some(resolved),
+        Some(&stderr_tail),
+    )
+    .await;
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+
+    // Ensure the temporary probe subprocess is always terminated cleanly.
+    let _ = child.kill();
+    let _ = child.status().await;
+
+    result
+}
+
+/// Runs an ACP v1 `initialize` handshake against any `ConnectTo<Client>` transport
+/// (used both for real subprocess `ByteStreams` and in-memory mock ACP tests).
+pub async fn test_harness_connection_with_transport<T>(
+    transport: T,
+    timeout: Duration,
+    resolved_path: Option<PathBuf>,
+    stderr_tail: Option<&Arc<Mutex<Vec<String>>>>,
+) -> HarnessTestResult
+where
+    T: ConnectTo<Client> + Send + 'static,
+{
+    let started = Instant::now();
+    let captured: Arc<Mutex<Option<(Option<String>, Option<String>, Option<String>)>>> =
+        Arc::new(Mutex::new(None));
+    let captured_inner = captured.clone();
+
+    let outcome = tokio::time::timeout(timeout, async move {
+        Client
+            .v1()
+            .name("orchestrator-probe")
+            .connect_with(transport, move |connection: ConnectionTo<Agent>| async move {
+                let init_req = InitializeRequest::new(ProtocolVersion::V1).client_info(
+                    Implementation::new("orchestrator", env!("CARGO_PKG_VERSION")),
+                );
+                let init_resp = connection.send_request(init_req).block_task().await?;
+
+                let mut agent_name = None;
+                let mut agent_version = None;
+                if let Some(info) = init_resp.agent_info {
+                    if !info.name.trim().is_empty() {
+                        agent_name = Some(info.name);
+                    }
+                    if !info.version.trim().is_empty() {
+                        agent_version = Some(info.version);
+                    }
+                }
+                let protocol_version = Some(format!("{}", init_resp.protocol_version));
+                if let Ok(mut guard) = captured_inner.lock() {
+                    *guard = Some((agent_name, agent_version, protocol_version));
+                }
+                Ok(())
+            })
+            .await
+    })
+    .await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    match outcome {
+        Ok(Ok(())) => {
+            let (agent_name, agent_version, protocol_version) = captured
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or((None, None, None));
+            let display_agent = match (&agent_name, &agent_version) {
+                (Some(name), Some(ver)) => format!("{name} v{ver}"),
+                (Some(name), None) => name.clone(),
+                _ => "ACP Agent".to_string(),
+            };
+            let proto = protocol_version
+                .as_deref()
+                .map(|p| format!(" (ACP v{p})"))
+                .unwrap_or_default();
+            HarnessTestResult {
+                ok: true,
+                resolved_path,
+                agent_name,
+                agent_version,
+                protocol_version,
+                elapsed_ms,
+                message: format!("Connected to {display_agent}{proto} in {elapsed_ms} ms."),
+            }
+        }
+        Ok(Err(err)) => {
+            let tail = stderr_tail
+                .and_then(|t| t.lock().ok())
+                .filter(|lines| !lines.is_empty())
+                .map(|lines| format!(" ({})", lines.join(" | ")))
+                .unwrap_or_default();
+            HarnessTestResult {
+                ok: false,
+                resolved_path,
+                agent_name: None,
+                agent_version: None,
+                protocol_version: None,
+                elapsed_ms,
+                message: format!("ACP initialize handshake failed: {err}{tail}"),
+            }
+        }
+        Err(_) => {
+            let tail = stderr_tail
+                .and_then(|t| t.lock().ok())
+                .filter(|lines| !lines.is_empty())
+                .map(|lines| format!(" ({})", lines.join(" | ")))
+                .unwrap_or_default();
+            HarnessTestResult {
+                ok: false,
+                resolved_path,
+                agent_name: None,
+                agent_version: None,
+                protocol_version: None,
+                elapsed_ms,
+                message: format!(
+                    "Timed out after {}s waiting for ACP initialize response.{tail}",
+                    timeout.as_secs()
+                ),
+            }
+        }
+    }
+}
+
 /// Resolves an ACP harness command across `PATH` and common macOS/Linux user bin
 /// directories (so GUI-launched apps find `~/.local/bin/agy`, Homebrew, etc.).
 pub fn resolve_harness_command(command: &str) -> Option<PathBuf> {
@@ -1294,5 +1537,68 @@ mod tests {
         assert_eq!(modes, vec!["plan", "default", "auto"]);
 
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_harness_connection_succeeds_against_mock_acp_server() {
+        let (client_ch, agent_ch) = Channel::duplex();
+
+        tokio::spawn(async move {
+            let _ = Agent
+                .v1()
+                .name("probe-mock-agent")
+                .on_receive_request(
+                    async move |req: InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            InitializeResponse::new(req.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new())
+                                .agent_info(Implementation::new("Mock ACP Server", "2.4.1")),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let result = test_harness_connection_with_transport(
+            client_ch,
+            Duration::from_secs(5),
+            Some(PathBuf::from("/usr/local/bin/mock-acp")),
+            None,
+        )
+        .await;
+
+        assert!(result.ok, "expected handshake ok, got: {}", result.message);
+        assert_eq!(result.agent_name.as_deref(), Some("Mock ACP Server"));
+        assert_eq!(result.agent_version.as_deref(), Some("2.4.1"));
+        assert!(result.protocol_version.is_some());
+        assert!(result.message.contains("Mock ACP Server v2.4.1"));
+    }
+
+    #[tokio::test]
+    async fn test_harness_connection_reports_timeout_and_missing_binary() {
+        let missing = HarnessConfig {
+            id: "missing".to_string(),
+            name: "Missing".to_string(),
+            command: "definitely-nonexistent-acp-binary-xyz".to_string(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+        };
+        let missing_res = test_harness_connection(&missing).await;
+        assert!(!missing_res.ok);
+        assert!(missing_res.message.contains("not found"));
+
+        // Stalled transport should time out cleanly.
+        let (client_ch, _held_agent_ch) = Channel::duplex();
+        let timeout_res = test_harness_connection_with_transport(
+            client_ch,
+            Duration::from_millis(120),
+            None,
+            None,
+        )
+        .await;
+        assert!(!timeout_res.ok);
+        assert!(timeout_res.message.contains("Timed out"));
     }
 }

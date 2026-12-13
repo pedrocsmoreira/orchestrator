@@ -1,5 +1,6 @@
 pub mod config_store;
 pub mod db;
+pub mod env_detect;
 pub mod state_store;
 
 pub use config_store::ConfigStore;
@@ -10,8 +11,9 @@ use async_trait::async_trait;
 use orchestrator_acp::{AcpEvent, AcpSessionHandle};
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, CreateSessionRequest,
-    DiffBundle, HostClient, HostId, HostInfo, PendingPermission, PermissionMode, ProjectId,
-    ProjectSummary, ProtocolError, SessionEvent, TerminalId, TerminalSummary, TurnCheckpoint,
+    DetectedEnvironment, DiffBundle, HarnessConfig, HarnessTestResult, HostClient, HostId,
+    HostInfo, PendingPermission, PermissionMode, ProjectId, ProjectSummary, ProtocolError,
+    SessionEvent, TerminalId, TerminalSummary, TurnCheckpoint,
 };
 use orchestrator_pty::{PtyEvent, PtySession};
 use std::collections::HashMap;
@@ -190,6 +192,25 @@ impl LocalHost {
 
     pub fn info(&self) -> &HostInfo {
         &self.info
+    }
+
+    pub fn detect_environment_sync(&self) -> DetectedEnvironment {
+        env_detect::detect_environment()
+    }
+
+    /// Runs a live ACP v1 `initialize` handshake for `harness` on the host's
+    /// Tokio runtime and sends the result over an `async_channel` so GPUI views
+    /// can await it asynchronously without blocking the UI thread.
+    pub fn test_harness_async(
+        &self,
+        harness: HarnessConfig,
+    ) -> async_channel::Receiver<HarnessTestResult> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.rt().spawn(async move {
+            let result = orchestrator_acp::test_harness_connection(&harness).await;
+            let _ = tx.send(result).await;
+        });
+        rx
     }
 
     pub fn config_path(&self) -> &Path {
@@ -1407,6 +1428,17 @@ impl Default for LocalHost {
 impl HostClient for LocalHost {
     async fn host_info(&self) -> Result<HostInfo, ProtocolError> {
         Ok(self.info.clone())
+    }
+
+    async fn detect_environment(&self) -> Result<DetectedEnvironment, ProtocolError> {
+        Ok(self.detect_environment_sync())
+    }
+
+    async fn test_harness(&self, harness: HarnessConfig) -> Result<HarnessTestResult, ProtocolError> {
+        let rx = self.test_harness_async(harness);
+        rx.recv()
+            .await
+            .map_err(|_| ProtocolError::Acp("ACP connection test task cancelled".to_string()))
     }
 
     async fn get_config(&self) -> Result<AppConfig, ProtocolError> {

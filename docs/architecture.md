@@ -83,5 +83,6 @@ orchestrator/
 
 ## 5. Target Platforms & Phased Scope
 
-- **Phase 1 (MVP):** Local-only features on **macOS** — worktrees, ACP sessions (with Antigravity CLI), Plan/Edit/Auto permissions, turn/branch diff review, embedded terminal (default shell), Open in IDE / External Terminal, and Config UI.
-- **Phase 2 (Full Release):** Remote machines over Cloudflare Tunnels (Managed + Bring-Your-Own), headless `orchestrator-daemon`, App-to-App remote control, and **Linux** support alongside macOS.
+- **Phase 1 (Local MVP — Complete):** Local-only features on **macOS** — worktrees, ACP sessions (with Antigravity CLI), Plan/Edit/Auto permissions, turn/branch diff review, embedded terminal (default shell), Open in IDE / External Terminal, SQLite persistence, and Config UI.
+- **Phase 2 (Usability & First-Boot):** First-boot onboarding wizard (ACP provider setup, environment checks, tools/worktrees/defaults), chat & workspace ergonomics, and daily-driver usability polish.
+- **Phase 3 (Remote, Daemon & Linux):** Remote machines over Cloudflare Tunnels (Managed + Bring-Your-Own), headless `orchestrator-daemon`, App-to-App remote control, and **Linux** support alongside macOS.

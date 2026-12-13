@@ -1,10 +1,10 @@
-# Phase 2: Daemon, Remote Connections & Linux
+# Phase 3: Daemon, Remote Connections & Linux
 
-**Goal:** Extend the Phase 1 Host Runtime to support remote machines (both headless daemons and remote workstations running the full GPUI app) over Cloudflare Tunnels, and add Linux support — again broken into small steps with a **Human Testing Checkpoint** after each step.
+**Goal:** Extend the Host Runtime to support remote machines (both headless daemons and remote workstations running the full GPUI app) over Cloudflare Tunnels, and add Linux support — broken into small steps with a **Human Testing Checkpoint** after each step.
 
 ---
 
-## Step 2.1: Unified Host WebSocket Server & Remote Client (Localhost Loopback Test)
+## Step 3.1: Unified Host WebSocket Server & Remote Client (Localhost Loopback Test)
 
 **Goal:** Expose `orchestrator-host` over an authenticated loopback WebSocket server and verify the entire app works remotely over `ws://127.0.0.1:<port>` before introducing daemons or tunnels.
 
@@ -23,7 +23,7 @@
 
 ---
 
-## Step 2.2: Headless `orchestrator-daemon` Binary
+## Step 3.2: Headless `orchestrator-daemon` Binary
 
 **Goal:** Package `orchestrator-host` into a standalone headless CLI daemon for servers and remote coding machines that do not run a GUI.
 
@@ -35,12 +35,12 @@
 
 **Human Testing Checkpoint:**
 - [ ] Start `orchestrator-daemon` from the command line on a machine without opening the GPUI app.
-- [ ] Connect the GPUI app to the running daemon and verify all core flows (worktrees, Antigravity CLI ACP session, diffs, embedded terminal) work identically to Step 2.1.
+- [ ] Connect the GPUI app to the running daemon and verify all core flows (worktrees, Antigravity CLI ACP session, diffs, embedded terminal) work identically to Step 3.1.
 - [ ] Stop the daemon (`Ctrl+C` / `SIGTERM`) and verify no orphaned harness or shell child processes remain.
 
 ---
 
-## Step 2.3: Cloudflare Tunnels (Managed & Bring-Your-Own) + App-to-App Remote Control
+## Step 3.3: Cloudflare Tunnels (Managed & Bring-Your-Own) + App-to-App Remote Control
 
 **Goal:** Enable secure remote access over Cloudflare Tunnels with full user choice in the Config UI and zero conflict with existing `cloudflared` setups.
 
@@ -60,7 +60,7 @@
 
 ---
 
-## Step 2.4: Multi-Machine Sidebar UX & Remote IDE Support
+## Step 3.4: Multi-Machine Sidebar UX & Remote IDE Support
 
 **Goal:** Make working across Local and multiple Remote machines effortless inside one unified interface.
 
@@ -76,7 +76,7 @@
 
 ---
 
-## Step 2.5: Linux Cross-Platform Support & Release Hardening
+## Step 3.5: Linux Cross-Platform Support & Release Hardening
 
 **Goal:** Ensure full first-class support for both **macOS** and **Linux** (desktop app and headless daemon).
 
@@ -87,7 +87,7 @@
   - Cross-platform config/data directory paths and `orchestrator-daemon` systemd integration.
 - Add cross-platform build/test checks and document macOS + Linux build steps in `docs/`.
 
-**Human Testing Checkpoint (Phase 2 Full Release Sign-Off):**
+**Human Testing Checkpoint (Phase 3 Full Release Sign-Off):**
 - [ ] Build and run `orchestrator-app` natively on Linux (verify UI, worktrees, ACP, diffs, embedded terminal, IDE/terminal openers).
 - [ ] Build and run `orchestrator-daemon` on Linux (including via `systemd` service).
 - [ ] Run end-to-end cross-OS remote control (e.g., macOS laptop controlling Linux daemon over Cloudflare Tunnel, and macOS laptop controlling desktop full app).

@@ -182,9 +182,17 @@ pub struct DefaultsConfig {
     pub permission_mode: PermissionMode,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Root persisted Orchestrator configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
     pub default_harness_id: String,
     #[serde(default)]
     pub harnesses: Vec<HarnessConfig>,
@@ -200,6 +208,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         let agy = HarnessConfig::antigravity_preset();
         Self {
+            onboarding_completed: false,
+            notifications_enabled: true,
             default_harness_id: agy.id.clone(),
             harnesses: vec![agy],
             worktrees: WorktreeConfig::default(),
@@ -281,6 +291,8 @@ mod tests {
     fn default_config_is_valid_and_includes_antigravity_cli() {
         let cfg = AppConfig::default();
         assert!(cfg.validate().is_ok());
+        assert!(!cfg.onboarding_completed);
+        assert!(cfg.notifications_enabled);
         let harness = cfg.default_harness().expect("default harness should exist");
         assert_eq!(harness.id, "antigravity-cli");
         assert_eq!(harness.command, "agy");

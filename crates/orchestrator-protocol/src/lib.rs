@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod config;
 pub mod diff;
+pub mod env;
 
 pub use chat::{
     ChatMessage, ChatMessageRole, PendingPermission, PermissionChoice, SessionEvent, ToolCallItem,
@@ -13,6 +14,7 @@ pub use config::{
 pub use diff::{
     DiffBundle, DiffFile, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, TurnCheckpoint,
 };
+pub use env::{DetectedEnvironment, DetectedHarness, DetectedTool, HarnessTestResult};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -216,6 +218,8 @@ pub enum ProtocolError {
 #[async_trait]
 pub trait HostClient: Send + Sync {
     async fn host_info(&self) -> Result<HostInfo, ProtocolError>;
+    async fn detect_environment(&self) -> Result<DetectedEnvironment, ProtocolError>;
+    async fn test_harness(&self, harness: HarnessConfig) -> Result<HarnessTestResult, ProtocolError>;
     async fn get_config(&self) -> Result<AppConfig, ProtocolError>;
     async fn save_config(&self, config: AppConfig) -> Result<(), ProtocolError>;
     async fn list_projects(&self) -> Result<Vec<ProjectSummary>, ProtocolError>;

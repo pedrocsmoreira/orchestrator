@@ -6,7 +6,8 @@ use gpui::{
 };
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
-    AppConfig, HarnessConfig, IdePreset, PermissionMode, TerminalPreset,
+    AppConfig, DetectedEnvironment, HarnessConfig, HarnessTestResult, IdePreset, PermissionMode,
+    TerminalPreset,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -44,6 +45,19 @@ impl SettingsTab {
     }
 }
 
+#[derive(Debug, Clone)]
+enum HarnessTestState {
+    Idle,
+    Testing {
+        harness_id: String,
+        nonce: u64,
+    },
+    Finished {
+        harness_id: String,
+        result: HarnessTestResult,
+    },
+}
+
 pub struct SettingsView {
     host: Arc<LocalHost>,
     theme: Theme,
@@ -51,10 +65,13 @@ pub struct SettingsView {
 
     active_tab: SettingsTab,
     draft: AppConfig,
+    detected_env: DetectedEnvironment,
     selected_harness_idx: usize,
     dirty: bool,
     validation_error: Option<SharedString>,
     saved_message: Option<SharedString>,
+    harness_test_state: HarnessTestState,
+    harness_test_nonce: u64,
 
     // Harness editor inputs
     harness_name_input: Entity<TextInput>,
@@ -78,6 +95,7 @@ impl EventEmitter<SettingsEvent> for SettingsView {}
 impl SettingsView {
     pub fn new(host: Arc<LocalHost>, theme: Theme, cx: &mut Context<Self>) -> Self {
         let draft = host.config_snapshot();
+        let detected_env = host.detect_environment_sync();
         let selected_harness_idx = draft
             .harnesses
             .iter()
@@ -184,6 +202,7 @@ impl SettingsView {
                 if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
                     h.command = val.trim().to_string();
                 }
+                this.clear_harness_test_state();
                 this.mark_dirty(cx);
             }
         })
@@ -194,6 +213,7 @@ impl SettingsView {
                 if let Some(h) = this.draft.harnesses.get_mut(this.selected_harness_idx) {
                     h.args = parse_args(val);
                 }
+                this.clear_harness_test_state();
                 this.mark_dirty(cx);
             }
         })
@@ -212,6 +232,7 @@ impl SettingsView {
                         this.validation_error = Some(err.into());
                     }
                 }
+                this.clear_harness_test_state();
                 this.dirty = true;
                 this.saved_message = None;
                 cx.notify();
@@ -270,10 +291,13 @@ impl SettingsView {
             focus_handle: cx.focus_handle(),
             active_tab: SettingsTab::Harnesses,
             draft,
+            detected_env,
             selected_harness_idx,
             dirty: false,
             validation_error: None,
             saved_message: None,
+            harness_test_state: HarnessTestState::Idle,
+            harness_test_nonce: 0,
             harness_name_input,
             harness_id_input,
             harness_cmd_input,
@@ -334,9 +358,72 @@ impl SettingsView {
             .update(cx, |i, cx| i.set_value(shell_override, cx));
     }
 
+    fn clear_harness_test_state(&mut self) {
+        self.harness_test_nonce = self.harness_test_nonce.wrapping_add(1);
+        self.harness_test_state = HarnessTestState::Idle;
+    }
+
+    fn test_selected_harness(&mut self, cx: &mut Context<Self>) {
+        let Some(mut harness) = self.draft.harnesses.get(self.selected_harness_idx).cloned() else {
+            return;
+        };
+
+        // Ensure any typed env var edits are validated before probing.
+        let env_raw = self.harness_env_input.read(cx).value().to_string();
+        match parse_env_map(&env_raw) {
+            Ok(env) => harness.env = env,
+            Err(err) => {
+                self.harness_test_state = HarnessTestState::Finished {
+                    harness_id: harness.id,
+                    result: HarnessTestResult {
+                        ok: false,
+                        resolved_path: None,
+                        agent_name: None,
+                        agent_version: None,
+                        protocol_version: None,
+                        elapsed_ms: 0,
+                        message: err,
+                    },
+                };
+                cx.notify();
+                return;
+            }
+        }
+
+        self.harness_test_nonce = self.harness_test_nonce.wrapping_add(1);
+        let nonce = self.harness_test_nonce;
+        let harness_id = harness.id.clone();
+        self.harness_test_state = HarnessTestState::Testing {
+            harness_id: harness_id.clone(),
+            nonce,
+        };
+        cx.notify();
+
+        let rx = self.host.test_harness_async(harness);
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if matches!(
+                        this.harness_test_state,
+                        HarnessTestState::Testing { nonce: active_nonce, .. }
+                            if active_nonce == nonce
+                    ) {
+                        this.harness_test_state = HarnessTestState::Finished {
+                            harness_id,
+                            result,
+                        };
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn select_harness(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.draft.harnesses.len() {
             self.selected_harness_idx = idx;
+            self.clear_harness_test_state();
             self.sync_selected_harness_inputs(cx);
             cx.notify();
         }
@@ -357,6 +444,7 @@ impl SettingsView {
 
         self.draft.harnesses.push(preset);
         self.selected_harness_idx = self.draft.harnesses.len() - 1;
+        self.clear_harness_test_state();
         self.sync_selected_harness_inputs(cx);
         self.mark_dirty(cx);
     }
@@ -376,6 +464,7 @@ impl SettingsView {
         if self.draft.default_harness_id == removed.id {
             self.draft.default_harness_id = self.draft.harnesses[0].id.clone();
         }
+        self.clear_harness_test_state();
         self.sync_selected_harness_inputs(cx);
         self.mark_dirty(cx);
     }
@@ -398,6 +487,7 @@ impl SettingsView {
         self.dirty = false;
         self.validation_error = None;
         self.saved_message = None;
+        self.clear_harness_test_state();
         self.sync_all_inputs(cx);
         cx.notify();
     }
@@ -465,17 +555,25 @@ impl SettingsView {
         let selected_idx = self.selected_harness_idx;
         let default_id = self.draft.default_harness_id.clone();
         let can_delete = self.draft.harnesses.len() > 1;
-        let selected_is_default = self
-            .draft
-            .harnesses
-            .get(selected_idx)
-            .map(|h| h.id == default_id)
-            .unwrap_or(false);
+        let selected_harness = self.draft.harnesses.get(selected_idx);
+        let selected_id = selected_harness.map(|h| h.id.as_str()).unwrap_or("");
+        let selected_is_default = selected_id == default_id;
+        let is_testing_selected = matches!(
+            &self.harness_test_state,
+            HarnessTestState::Testing { harness_id, .. } if harness_id == selected_id
+        );
+        let finished_test_result = match &self.harness_test_state {
+            HarnessTestState::Finished { harness_id, result } if harness_id == selected_id => {
+                Some(result.clone())
+            }
+            _ => None,
+        };
 
         let view_agy = cx.entity();
         let view_claude = cx.entity();
         let view_codex = cx.entity();
         let view_custom = cx.entity();
+        let view_test = cx.entity();
         let view_set_default = cx.entity();
         let view_delete = cx.entity();
 
@@ -581,6 +679,11 @@ impl SettingsView {
                     .children(self.draft.harnesses.iter().enumerate().map(|(idx, harness)| {
                         let is_selected = idx == selected_idx;
                         let is_default = harness.id == default_id;
+                        let is_detected_installed = self
+                            .detected_env
+                            .harnesses
+                            .iter()
+                            .any(|d| d.installed && d.preset.command == harness.command);
                         let view = cx.entity();
 
                         div()
@@ -629,16 +732,28 @@ impl SettingsView {
                                             .child(format!("$ {}", harness.command_preview())),
                                     ),
                             )
-                            .child(if is_default {
-                                div().child(tag(
-                                    "Default",
-                                    theme.accent_soft,
-                                    theme.text_primary,
-                                    theme.accent,
-                                ))
-                            } else {
+                            .child(
                                 div()
-                            })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(is_detected_installed, |el| {
+                                        el.child(tag(
+                                            "Installed",
+                                            theme.diff_add_bg,
+                                            theme.diff_add_text,
+                                            theme.status_running,
+                                        ))
+                                    })
+                                    .when(is_default, |el| {
+                                        el.child(tag(
+                                            "Default",
+                                            theme.accent_soft,
+                                            theme.text_primary,
+                                            theme.accent,
+                                        ))
+                                    }),
+                            )
                     })),
             )
             .child(
@@ -668,6 +783,22 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(button(
+                                        "test-harness-btn",
+                                        if is_testing_selected {
+                                            "Testing..."
+                                        } else {
+                                            "Test Connection"
+                                        },
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_test.update(cx, |this, cx| {
+                                                this.test_selected_harness(cx);
+                                            });
+                                        },
+                                    ))
                                     .when(!selected_is_default, |el| {
                                         el.child(button(
                                             "set-default-harness-btn",
@@ -732,7 +863,71 @@ impl SettingsView {
                         "Environment Variables",
                         "Optional comma-separated pairs (e.g. RUST_LOG=info, FOO=bar)",
                         self.harness_env_input.clone(),
-                    )),
+                    ))
+                    .when(is_testing_selected, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_default)
+                                .text_size(px(12.0))
+                                .text_color(theme.text_secondary)
+                                .child("Running ACP v1 initialize handshake…"),
+                        )
+                    })
+                    .when_some(finished_test_result, |el, result| {
+                        let (bg, border, text_color, prefix) = if result.ok {
+                            (
+                                theme.diff_add_bg,
+                                theme.status_running,
+                                theme.diff_add_text,
+                                "✓",
+                            )
+                        } else {
+                            (
+                                theme.diff_del_bg,
+                                theme.status_error,
+                                theme.diff_del_text,
+                                "✕",
+                            )
+                        };
+                        let resolved_note = result
+                            .resolved_path
+                            .map(|p| format!("Executable: {}", p.display()));
+
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded_md()
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(text_color)
+                                        .child(format!("{prefix} {}", result.message)),
+                                )
+                                .when_some(resolved_note, |inner, note| {
+                                    inner.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(note),
+                                    )
+                                }),
+                        )
+                    }),
             )
     }
 
