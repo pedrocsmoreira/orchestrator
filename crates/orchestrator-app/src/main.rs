@@ -1,6 +1,7 @@
 mod icons;
 mod launchers;
 mod modals;
+mod onboarding;
 mod settings;
 mod shell;
 mod terminal_view;

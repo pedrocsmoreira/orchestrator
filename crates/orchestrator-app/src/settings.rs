@@ -16,6 +16,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     Saved(AppConfig),
+    RerunOnboarding,
     Closed,
 }
 
@@ -1138,6 +1139,7 @@ impl SettingsView {
         let theme = self.theme;
         let active_mode = self.draft.defaults.permission_mode;
         let config_path = self.host.config_path().display().to_string();
+        let view_rerun = cx.entity();
 
         div()
             .flex()
@@ -1243,6 +1245,48 @@ impl SettingsView {
                                     })
                             })),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Setup Wizard"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Re-run the guided first-boot wizard to detect tools and test your ACP provider."),
+                            ),
+                    )
+                    .child(button(
+                        "rerun-onboarding-btn",
+                        "Re-run Setup Wizard",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_rerun.update(cx, |_, cx| {
+                                cx.emit(SettingsEvent::RerunOnboarding);
+                            });
+                        },
+                    )),
             )
             .child(
                 div()

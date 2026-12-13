@@ -7,6 +7,7 @@ use crate::modals::{
     AddProjectEvent, AddProjectModal, DeleteSessionEvent, DeleteSessionModal, NewAgentEvent,
     NewAgentModal,
 };
+use crate::onboarding::{OnboardingEvent, OnboardingWizard};
 use crate::settings::{SettingsEvent, SettingsView};
 use crate::terminal_view::TerminalView;
 use crate::theme::{
@@ -119,6 +120,7 @@ pub struct OrchestratorShell {
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
     commit_input: Entity<TextInput>,
+    onboarding_wizard: Option<Entity<OnboardingWizard>>,
     active_modal: Option<ActiveModal>,
     permission_menu_open: bool,
     theme: Theme,
@@ -212,6 +214,8 @@ impl OrchestratorShell {
         })
         .detach();
 
+        let needs_onboarding = !config.onboarding_completed;
+
         let mut shell = Self {
             host,
             host_info,
@@ -230,6 +234,7 @@ impl OrchestratorShell {
             focus_handle: cx.focus_handle(),
             composer,
             commit_input,
+            onboarding_wizard: None,
             active_modal: None,
             permission_menu_open: false,
             theme,
@@ -246,14 +251,47 @@ impl OrchestratorShell {
             notice: None,
         };
 
-        if let Some(sid) = active_session_id {
+        if needs_onboarding {
+            shell.launch_onboarding_wizard(false, cx);
+        } else if let Some(sid) = active_session_id {
             shell.ensure_terminal_for_session(sid, cx);
         }
 
         shell
     }
 
+    fn launch_onboarding_wizard(&mut self, can_cancel: bool, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let theme = self.theme;
+        let wizard = cx.new(|cx| OnboardingWizard::new(host, theme, can_cancel, cx));
+
+        cx.subscribe(&wizard, |this, _, event: &OnboardingEvent, cx| match event {
+            OnboardingEvent::Completed(new_config) => {
+                this.config = new_config.clone();
+                this.projects = this.host.projects_snapshot();
+                this.sessions = this.host.sessions_snapshot();
+                this.onboarding_wizard = None;
+                if let Some(sid) = this.active_session_id {
+                    this.ensure_terminal_for_session(sid, cx);
+                }
+                this.set_info_notice("Setup complete — configuration saved.", cx);
+            }
+            OnboardingEvent::Cancelled => {
+                this.onboarding_wizard = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        self.active_modal = None;
+        self.onboarding_wizard = Some(wizard);
+        cx.notify();
+    }
+
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(wizard) = &self.onboarding_wizard {
+            return wizard.focus_handle(cx);
+        }
         self.composer.focus_handle(cx)
     }
 
@@ -777,6 +815,9 @@ impl OrchestratorShell {
                         cx,
                     );
                 }
+            }
+            SettingsEvent::RerunOnboarding => {
+                this.launch_onboarding_wizard(true, cx);
             }
             SettingsEvent::Closed => {
                 this.active_modal = None;
@@ -3550,6 +3591,20 @@ impl Render for OrchestratorShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
+        if let Some(wizard) = self.onboarding_wizard.clone() {
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(theme.bg_app)
+                .text_color(theme.text_primary)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::close_window))
+                .child(wizard)
+                .into_any_element();
+        }
+
         div()
             .relative()
             .flex()
@@ -3623,5 +3678,6 @@ impl Render for OrchestratorShell {
                 ActiveModal::NewAgent(view) => el.child(view),
                 ActiveModal::DeleteSession(view) => el.child(view),
             })
+            .into_any_element()
     }
 }
