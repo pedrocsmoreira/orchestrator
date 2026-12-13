@@ -17,12 +17,12 @@ use crate::theme::{
 };
 use crate::ui::{
     ButtonSize, ButtonVariant, TabOption, TextInput, TextInputEvent, button, icon_button,
-    mode_badge, status_badge, tab_bar, tag,
+    mode_badge, render_markdown, status_badge, tab_bar, tag,
 };
 use gpui::{
-    Animation, AnimationExt, App, Context, CursorStyle, Entity, FocusHandle, Focusable,
-    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
-    Window, actions, div, prelude::*, px, rgb, svg,
+    Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
+    Focusable, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
+    ScrollEvent, ScrollHandle, SharedString, Window, actions, div, prelude::*, px, rgb, svg,
 };
 use std::time::Duration;
 use orchestrator_host::LocalHost;
@@ -116,6 +116,12 @@ pub struct OrchestratorShell {
     selected_diff_file: Option<String>,
     expanded_thoughts: HashSet<Uuid>,
     expanded_tools: HashSet<String>,
+    chat_scroll_handle: ScrollHandle,
+    chat_auto_scroll: bool,
+    chat_scroll_pending: bool,
+    chat_user_scrolled: bool,
+    copied_code_block: Option<(String, u64)>,
+    copy_feedback_nonce: u64,
 
     focus_handle: FocusHandle,
     composer: Entity<TextInput>,
@@ -231,6 +237,12 @@ impl OrchestratorShell {
             selected_diff_file: None,
             expanded_thoughts: HashSet::new(),
             expanded_tools: HashSet::new(),
+            chat_scroll_handle: ScrollHandle::new(),
+            chat_auto_scroll: true,
+            chat_scroll_pending: active_session_id.is_some(),
+            chat_user_scrolled: false,
+            copied_code_block: None,
+            copy_feedback_nonce: 0,
             focus_handle: cx.focus_handle(),
             composer,
             commit_input,
@@ -329,6 +341,9 @@ impl OrchestratorShell {
                         list.push(message);
                     }
                 }
+                if self.active_session_id == Some(session_id) {
+                    self.scroll_chat_to_bottom_if_sticky();
+                }
             }
             SessionEvent::AssistantTextDelta {
                 session_id,
@@ -339,6 +354,9 @@ impl OrchestratorShell {
                     && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
                 {
                     msg.text.push_str(&delta);
+                }
+                if self.active_session_id == Some(session_id) {
+                    self.scroll_chat_to_bottom_if_sticky();
                 }
             }
             SessionEvent::AssistantThoughtDelta {
@@ -351,6 +369,9 @@ impl OrchestratorShell {
                 {
                     msg.thoughts.push_str(&delta);
                 }
+                if self.active_session_id == Some(session_id) {
+                    self.scroll_chat_to_bottom_if_sticky();
+                }
             }
             SessionEvent::ToolCallUpserted {
                 session_id,
@@ -361,6 +382,9 @@ impl OrchestratorShell {
                     && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
                 {
                     msg.upsert_tool_call(tool_call);
+                }
+                if self.active_session_id == Some(session_id) {
+                    self.scroll_chat_to_bottom_if_sticky();
                 }
             }
             SessionEvent::TurnCompleted {
@@ -377,6 +401,7 @@ impl OrchestratorShell {
                 self.pending_permissions.remove(&session_id);
                 if self.active_session_id == Some(session_id) {
                     self.notice = None;
+                    self.scroll_chat_to_bottom_if_sticky();
                 }
             }
             SessionEvent::TurnCheckpointRecorded {
@@ -515,11 +540,45 @@ impl OrchestratorShell {
         };
 
         self.notice = None;
+        self.force_scroll_chat_to_bottom();
         if let Err(err) = self.host.send_prompt_sync(session_id, text) {
             self.set_error_notice(err.to_string(), cx);
         } else {
             cx.notify();
         }
+    }
+
+    fn scroll_chat_to_bottom_if_sticky(&mut self) {
+        if self.chat_auto_scroll {
+            self.chat_scroll_pending = true;
+        }
+    }
+
+    fn force_scroll_chat_to_bottom(&mut self) {
+        self.chat_auto_scroll = true;
+        self.chat_scroll_pending = true;
+        self.chat_user_scrolled = false;
+    }
+
+    fn copy_code_block(&mut self, block_key: String, code: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.copy_feedback_nonce = self.copy_feedback_nonce.wrapping_add(1);
+        let nonce = self.copy_feedback_nonce;
+        self.copied_code_block = Some((block_key, nonce));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.copied_code_block, Some((_, active)) if active == nonce) {
+                    this.copied_code_block = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn cancel_active_turn(&mut self, cx: &mut Context<Self>) {
@@ -536,6 +595,7 @@ impl OrchestratorShell {
         self.active_session_id = Some(session_id);
         self.selected_diff_file = None;
         self.notice = None;
+        self.force_scroll_chat_to_bottom();
         self.reload_active_diff();
         if self.terminal_open {
             self.ensure_terminal_for_session(session_id, cx);
@@ -2408,12 +2468,18 @@ impl OrchestratorShell {
                     })
                     .into_any_element()
             } else {
-                // Scrollable conversation stream
+                // Scrollable conversation stream with smart auto-scroll
                 div()
                     .id("conversation-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.chat_scroll_handle)
+                    .on_scroll(cx.listener(|this, _ev: &ScrollEvent, _window, cx| {
+                        this.chat_user_scrolled = true;
+                        this.chat_scroll_pending = false;
+                        cx.notify();
+                    }))
                     .p(px(16.0))
                     .flex()
                     .flex_col()
@@ -3102,11 +3168,21 @@ impl OrchestratorShell {
                     .child(if msg.text.is_empty() && msg.is_streaming {
                         div().child(Self::render_typing_dots(msg_id, theme))
                     } else if !msg.text.is_empty() {
+                        let copied_key = self.copied_code_block.as_ref().map(|(k, _)| k.clone());
+                        let view_copy = view.clone();
                         div()
-                            .text_size(px(13.0))
-                            .line_height(px(21.0))
-                            .text_color(theme.text_primary)
-                            .child(msg.text)
+                            .w_full()
+                            .child(render_markdown(
+                                msg_id.to_string(),
+                                &msg.text,
+                                copied_key,
+                                theme,
+                                move |key, code, _window, cx| {
+                                    view_copy.update(cx, |this, cx| {
+                                        this.copy_code_block(key, code, cx);
+                                    });
+                                },
+                            ))
                     } else {
                         div()
                     })
@@ -4096,7 +4172,7 @@ impl Focusable for OrchestratorShell {
 }
 
 impl Render for OrchestratorShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
         if let Some(wizard) = self.onboarding_wizard.clone() {
@@ -4114,6 +4190,30 @@ impl Render for OrchestratorShell {
         }
 
         let has_active_session = self.active_session_id.is_some();
+
+        if has_active_session {
+            if self.chat_user_scrolled {
+                self.chat_user_scrolled = false;
+                let max_y = f32::from(self.chat_scroll_handle.max_offset().y).abs();
+                let scrolled = f32::from(self.chat_scroll_handle.offset().y).abs();
+                let distance_from_bottom = (max_y - scrolled).max(0.0);
+                self.chat_auto_scroll = max_y <= 1.0 || distance_from_bottom <= 48.0;
+            } else if self.chat_scroll_pending && self.chat_auto_scroll {
+                self.chat_scroll_pending = false;
+                self.chat_scroll_handle.scroll_to_bottom();
+                let handle = self.chat_scroll_handle.clone();
+                let entity = cx.entity().downgrade();
+                window.on_next_frame(move |_window, cx| {
+                    let still_sticky = entity
+                        .upgrade()
+                        .map(|e| e.read(cx).chat_auto_scroll)
+                        .unwrap_or(false);
+                    if still_sticky {
+                        handle.scroll_to_bottom();
+                    }
+                });
+            }
+        }
 
         div()
             .relative()
