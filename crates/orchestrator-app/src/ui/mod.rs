@@ -1,9 +1,11 @@
 pub mod badge;
 pub mod button;
+pub mod icon_button;
 pub mod tabs;
 pub mod text_input;
 
 pub use badge::{mode_badge, status_badge, tag};
 pub use button::{ButtonSize, ButtonVariant, button};
+pub use icon_button::icon_button;
 pub use tabs::{TabOption, tab_bar};
 pub use text_input::{TextInput, TextInputEvent, bind_text_input_keys};

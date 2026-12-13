@@ -1,3 +1,7 @@
+use crate::icons::{
+    ICON_CHEVRON_DOWN, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL, ICON_MENU, ICON_SEND,
+    ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL,
+};
 use crate::launchers;
 use crate::modals::{
     AddProjectEvent, AddProjectModal, DeleteSessionEvent, DeleteSessionModal, NewAgentEvent,
@@ -11,14 +15,15 @@ use crate::theme::{
     TERMINAL_MIN_HEIGHT, Theme,
 };
 use crate::ui::{
-    ButtonSize, ButtonVariant, TabOption, TextInput, TextInputEvent, button, mode_badge,
-    status_badge, tab_bar, tag,
+    ButtonSize, ButtonVariant, TabOption, TextInput, TextInputEvent, button, icon_button,
+    mode_badge, status_badge, tab_bar, tag,
 };
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyBinding,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Window, actions, div,
-    prelude::*, px,
+    Animation, AnimationExt, App, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
+    Window, actions, div, prelude::*, px, rgb, svg,
 };
+use std::time::Duration;
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
@@ -115,6 +120,7 @@ pub struct OrchestratorShell {
     composer: Entity<TextInput>,
     commit_input: Entity<TextInput>,
     active_modal: Option<ActiveModal>,
+    permission_menu_open: bool,
     theme: Theme,
 
     sidebar_open: bool,
@@ -225,6 +231,7 @@ impl OrchestratorShell {
             composer,
             commit_input,
             active_modal: None,
+            permission_menu_open: false,
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -945,7 +952,15 @@ impl OrchestratorShell {
     }
 
     fn on_close_modal(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
         if self.active_modal.take().is_some() {
+            changed = true;
+        }
+        if self.permission_menu_open {
+            self.permission_menu_open = false;
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1059,15 +1074,15 @@ impl OrchestratorShell {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(button(
+                    .child(icon_button(
                         "toggle-sidebar-btn",
-                        if sidebar_open { "Sidebar" } else { "Sidebar ▸" },
+                        ICON_MENU,
                         if sidebar_open {
-                            ButtonVariant::Secondary
+                            "Hide Sidebar (⌘B)"
                         } else {
-                            ButtonVariant::Ghost
+                            "Show Sidebar (⌘B)"
                         },
-                        ButtonSize::Sm,
+                        false,
                         &theme,
                         move |_, cx| {
                             view_for_sidebar.update(cx, |this, cx| {
@@ -1109,12 +1124,12 @@ impl OrchestratorShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(button(
+                    .gap(px(4.0))
+                    .child(icon_button(
                         "open-ide-btn",
+                        ICON_CODE,
                         ide_label,
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
+                        false,
                         &theme,
                         move |_, cx| {
                             view_for_ide.update(cx, |this, cx| {
@@ -1122,11 +1137,11 @@ impl OrchestratorShell {
                             });
                         },
                     ))
-                    .child(button(
+                    .child(icon_button(
                         "open-ext-term-btn",
-                        format!("Terminal: {term_label}"),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
+                        ICON_EXTERNAL_TERMINAL,
+                        format!("Open in External Terminal ({term_label})"),
+                        false,
                         &theme,
                         move |_, cx| {
                             view_for_ext_term.update(cx, |this, cx| {
@@ -1134,15 +1149,18 @@ impl OrchestratorShell {
                             });
                         },
                     ))
-                    .child(button(
+                    .child(
+                        div()
+                            .mx(px(4.0))
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .bg(theme.border_subtle),
+                    )
+                    .child(icon_button(
                         "toggle-diff-btn",
-                        "Diff",
-                        if diff_open {
-                            ButtonVariant::Active
-                        } else {
-                            ButtonVariant::Ghost
-                        },
-                        ButtonSize::Sm,
+                        ICON_DIFF,
+                        "Toggle Diff Review (⌘⇧D)",
+                        diff_open,
                         &theme,
                         move |_, cx| {
                             view_for_diff.update(cx, |this, cx| {
@@ -1151,15 +1169,11 @@ impl OrchestratorShell {
                             });
                         },
                     ))
-                    .child(button(
+                    .child(icon_button(
                         "toggle-term-btn",
-                        "Terminal",
-                        if terminal_open {
-                            ButtonVariant::Active
-                        } else {
-                            ButtonVariant::Ghost
-                        },
-                        ButtonSize::Sm,
+                        ICON_TERMINAL_PANEL,
+                        "Toggle Embedded Terminal (⌘J)",
+                        terminal_open,
                         &theme,
                         move |_, cx| {
                             view_for_term.update(cx, |this, cx| {
@@ -1173,15 +1187,11 @@ impl OrchestratorShell {
                             });
                         },
                     ))
-                    .child(button(
+                    .child(icon_button(
                         "settings-btn",
-                        "Settings",
-                        if settings_open {
-                            ButtonVariant::Active
-                        } else {
-                            ButtonVariant::Secondary
-                        },
-                        ButtonSize::Sm,
+                        ICON_SETTINGS,
+                        "Settings (⌘,)",
+                        settings_open,
                         &theme,
                         move |window, cx| {
                             view_for_settings.update(cx, |this, cx| {
@@ -1882,101 +1892,215 @@ impl OrchestratorShell {
                 )
             })
             .child(
-                // Prompt composer dock + Plan / Edit / Auto mode switcher
+                // Prompt composer dock with compact Permission <select> dropdown
                 div()
                     .flex_none()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap(px(8.0))
                     .p(px(12.0))
                     .bg(theme.bg_panel)
                     .border_t_1()
                     .border_color(theme.border_subtle)
+                    .child(self.render_permission_select(active_mode, cx))
+                    .child(self.composer.clone())
+                    .child(if is_running {
+                        div()
+                            .id("stop-turn-btn")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.0))
+                            .rounded_md()
+                            .bg(theme.diff_del_bg)
+                            .border_1()
+                            .border_color(theme.status_error)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.status_error))
+                            .active(|s| s.opacity(0.85))
+                            .child(
+                                svg()
+                                    .path(ICON_STOP)
+                                    .size(px(14.0))
+                                    .text_color(theme.diff_del_text),
+                            )
+                            .on_click(move |_, _, cx| {
+                                view_for_cancel.update(cx, |this, cx| {
+                                    this.cancel_active_turn(cx);
+                                });
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("send-prompt-btn")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.0))
+                            .rounded_md()
+                            .bg(theme.accent)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.accent_hover))
+                            .active(|s| s.opacity(0.85))
+                            .child(svg().path(ICON_SEND).size(px(15.0)).text_color(rgb(0xffffff)))
+                            .on_click(move |_, window, cx| {
+                                let maybe_text = composer_for_send
+                                    .update(cx, |input, cx| input.take_trimmed(window, cx));
+                                if let Some(text) = maybe_text {
+                                    view_for_send.update(cx, |this, cx| {
+                                        this.submit_prompt(text, cx);
+                                    });
+                                }
+                            })
+                            .into_any_element()
+                    }),
+            )
+    }
+
+    fn render_permission_select(
+        &self,
+        active_mode: PermissionMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let is_open = self.permission_menu_open;
+        let view_toggle = cx.entity();
+
+        let (dot_color, border_color) = match active_mode {
+            PermissionMode::Plan => (theme.text_secondary, theme.border_default),
+            PermissionMode::Edit => (theme.accent, theme.border_default),
+            PermissionMode::Auto => (theme.status_running, theme.border_default),
+        };
+
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id("permission-select-trigger")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(32.0))
+                    .min_w(px(82.0))
+                    .px(px(10.0))
+                    .rounded_md()
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(if is_open {
+                        theme.border_focus
+                    } else {
+                        border_color
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_toggle.update(cx, |this, cx| {
+                            this.permission_menu_open = !this.permission_menu_open;
+                            cx.notify();
+                        });
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(self.composer.clone())
-                            .child(if is_running {
-                                button(
-                                    "stop-turn-btn",
-                                    "Stop",
-                                    ButtonVariant::Danger,
-                                    ButtonSize::Md,
-                                    &theme,
-                                    move |_, cx| {
-                                        view_for_cancel.update(cx, |this, cx| {
-                                            this.cancel_active_turn(cx);
-                                        });
-                                    },
-                                )
-                                .into_any_element()
-                            } else {
-                                button(
-                                    "send-prompt-btn",
-                                    "Send",
-                                    ButtonVariant::Primary,
-                                    ButtonSize::Md,
-                                    &theme,
-                                    move |window, cx| {
-                                        let maybe_text = composer_for_send
-                                            .update(cx, |input, cx| input.take_trimmed(window, cx));
-                                        if let Some(text) = maybe_text {
-                                            view_for_send.update(cx, |this, cx| {
-                                                this.submit_prompt(text, cx);
-                                            });
-                                        }
-                                    },
-                                )
-                                .into_any_element()
-                            }),
+                            .gap(px(6.0))
+                            .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(active_mode.label()),
+                            ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child("Permission Mode:"),
-                                    )
-                                    .children(PermissionMode::ALL.into_iter().map(|mode| {
-                                        let is_selected = mode == active_mode;
-                                        let view = cx.entity();
-                                        button(
-                                            SharedString::from(format!("mode-{}", mode.label())),
-                                            mode.label(),
-                                            if is_selected {
-                                                ButtonVariant::Active
-                                            } else {
-                                                ButtonVariant::Ghost
-                                            },
-                                            ButtonSize::Sm,
-                                            &theme,
-                                            move |_, cx| {
-                                                view.update(cx, |this, cx| {
-                                                    this.set_permission_mode(mode, cx);
-                                                });
-                                            },
-                                        )
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(active_mode.description()),
-                            ),
+                        svg()
+                            .path(ICON_CHEVRON_DOWN)
+                            .size(px(13.0))
+                            .text_color(theme.text_muted),
                     ),
             )
+            .when(is_open, |el| {
+                el.child(
+                    div()
+                        .id("permission-select-menu")
+                        .absolute()
+                        .bottom(px(38.0))
+                        .left_0()
+                        .w(px(116.0))
+                        .p(px(4.0))
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(PermissionMode::ALL.into_iter().map(|mode| {
+                            let is_selected = mode == active_mode;
+                            let view_opt = cx.entity();
+                            let opt_dot = match mode {
+                                PermissionMode::Plan => theme.text_secondary,
+                                PermissionMode::Edit => theme.accent,
+                                PermissionMode::Auto => theme.status_running,
+                            };
+
+                            div()
+                                .id(SharedString::from(format!(
+                                    "perm-select-opt-{}",
+                                    mode.label()
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(if is_selected {
+                                    theme.bg_active
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(move |s| {
+                                    if is_selected { s } else { s.bg(theme.bg_hover) }
+                                })
+                                .on_click(move |_, _, cx| {
+                                    view_opt.update(cx, |this, cx| {
+                                        this.permission_menu_open = false;
+                                        this.set_permission_mode(mode, cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().size(px(6.0)).rounded_full().bg(opt_dot))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_primary)
+                                                .child(mode.label()),
+                                        ),
+                                )
+                                .when(is_selected, |r| {
+                                    r.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.border_focus)
+                                            .child("✓"),
+                                    )
+                                })
+                        })),
+                )
+            })
     }
 
     fn render_permission_card(
@@ -2109,151 +2233,148 @@ impl OrchestratorShell {
         let theme = self.theme;
         let msg_id = msg.id;
 
-        let (role_label, bg, border, role_color) = match msg.role {
-            ChatMessageRole::User => (
-                "You",
-                theme.bg_elevated,
-                theme.border_default,
-                theme.border_focus,
-            ),
-            ChatMessageRole::Assistant => (
-                "Assistant",
-                theme.bg_panel,
-                theme.border_subtle,
-                theme.text_secondary,
-            ),
-            ChatMessageRole::System => (
-                "System",
-                theme.bg_app,
-                theme.border_subtle,
-                theme.text_muted,
-            ),
-            ChatMessageRole::Error => (
-                "Error",
-                theme.diff_del_bg,
-                theme.status_error,
-                theme.diff_del_text,
-            ),
-        };
+        // System messages render as subtle centered status pills rather than chat boxes.
+        if msg.role == ChatMessageRole::System {
+            return div()
+                .flex()
+                .w_full()
+                .justify_center()
+                .py(px(2.0))
+                .child(
+                    div()
+                        .max_w(px(640.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_md()
+                        .bg(theme.bg_sidebar)
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_muted)
+                        .child(msg.text),
+                )
+                .into_any_element();
+        }
 
+        // User messages render as crisp right-aligned accent bubbles.
+        if msg.role == ChatMessageRole::User {
+            return div()
+                .flex()
+                .w_full()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(px(560.0))
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded_xl()
+                        .bg(theme.accent)
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(rgb(0xffffff))
+                        .child(msg.text),
+                )
+                .into_any_element();
+        }
+
+        // Error messages render as left-aligned red alert bubbles.
+        if msg.role == ChatMessageRole::Error {
+            return div()
+                .flex()
+                .w_full()
+                .justify_start()
+                .child(
+                    div()
+                        .max_w(px(680.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded_xl()
+                        .bg(theme.diff_del_bg)
+                        .border_1()
+                        .border_color(theme.status_error)
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
+                        .text_color(theme.diff_del_text)
+                        .child(msg.text),
+                )
+                .into_any_element();
+        }
+
+        // Assistant messages render as left-aligned elevated bubbles.
         let thoughts_expanded = self.expanded_thoughts.contains(&msg_id);
         let has_thoughts = !msg.thoughts.trim().is_empty();
         let thoughts_len = msg.thoughts.len();
         let view_thoughts = view.clone();
+        let stop_note = (!msg.is_streaming)
+            .then(|| msg.stop_reason.as_deref())
+            .flatten()
+            .filter(|r| *r != "end_turn")
+            .map(|r| match r {
+                "cancelled" => "Cancelled".to_string(),
+                other => format!("Stopped ({other})"),
+            });
+
+        // Before any text, thoughts, or tool calls arrive, show a sleek animated `• • •` typing bubble.
+        if msg.is_streaming
+            && msg.text.is_empty()
+            && msg.tool_calls.is_empty()
+            && !has_thoughts
+        {
+            return div()
+                .flex()
+                .w_full()
+                .justify_start()
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded_xl()
+                        .bg(theme.bg_panel)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .child(Self::render_typing_dots(msg_id, theme)),
+                )
+                .into_any_element();
+        }
+
+        // If a turn ended (e.g. cancelled) before any content arrived, render a clean subtle caption — no nested box.
+        if !msg.is_streaming
+            && msg.text.is_empty()
+            && msg.tool_calls.is_empty()
+            && !has_thoughts
+        {
+            let label = stop_note.unwrap_or_else(|| "No response".to_string());
+            return div()
+                .flex()
+                .w_full()
+                .justify_center()
+                .py(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(label),
+                )
+                .into_any_element();
+        }
 
         div()
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded_md()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
+            .w_full()
+            .justify_start()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(role_color)
-                            .child(role_label),
-                    )
-                    .child(if msg.is_streaming {
-                        div().child(tag(
-                            "Streaming…",
-                            theme.accent_soft,
-                            theme.text_primary,
-                            theme.accent,
-                        ))
-                    } else if let Some(reason) = &msg.stop_reason {
-                        if reason != "end_turn" {
-                            div().child(tag(
-                                reason.clone(),
-                                theme.bg_elevated,
-                                theme.text_muted,
-                                theme.border_subtle,
-                            ))
-                        } else {
-                            div()
-                        }
-                    } else {
-                        div()
-                    }),
-            )
-            .when(has_thoughts, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .rounded_sm()
-                        .bg(theme.bg_app)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("thought-toggle-{msg_id}")))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .on_click(move |_, _, cx| {
-                                    view_thoughts.update(cx, |this, cx| {
-                                        if !this.expanded_thoughts.remove(&msg_id) {
-                                            this.expanded_thoughts.insert(msg_id);
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child(format!(
-                                            "{} Thinking ({thoughts_len} chars)",
-                                            if thoughts_expanded { "▾" } else { "▸" }
-                                        )),
-                                ),
-                        )
-                        .when(thoughts_expanded, |inner| {
-                            inner.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .border_t_1()
-                                    .border_color(theme.border_subtle)
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(theme.text_muted)
-                                    .child(msg.thoughts.clone()),
-                            )
-                        }),
-                )
-            })
-            .when(!msg.tool_calls.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .children(msg.tool_calls.iter().map(|tc| {
-                            let tool_key = format!("{msg_id}:{}", tc.id);
-                            let is_expanded = self.expanded_tools.contains(&tool_key);
-                            let has_detail = tc.detail.is_some();
-                            let view_tool = view.clone();
-
-                            let dot_color = match tc.status {
-                                ToolCallState::Pending => theme.status_idle,
-                                ToolCallState::InProgress => theme.status_attention,
-                                ToolCallState::Completed => theme.status_running,
-                                ToolCallState::Failed => theme.status_error,
-                            };
-
+                    .flex_col()
+                    .gap(px(8.0))
+                    .max_w(px(680.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded_xl()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .when(has_thoughts, |el| {
+                        el.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -2263,113 +2384,223 @@ impl OrchestratorShell {
                                 .border_color(theme.border_subtle)
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("tool-card-{tool_key}")))
+                                        .id(SharedString::from(format!("thought-toggle-{msg_id}")))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
                                         .px(px(8.0))
-                                        .py(px(6.0))
-                                        .when(has_detail, |row| {
-                                            let key = tool_key.clone();
-                                            row.cursor_pointer()
-                                                .hover(|s| s.bg(theme.bg_hover))
-                                                .on_click(move |_, _, cx| {
-                                                    view_tool.update(cx, |this, cx| {
-                                                        if !this.expanded_tools.remove(&key) {
-                                                            this.expanded_tools.insert(key.clone());
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                })
+                                        .py(px(5.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .on_click(move |_, _, cx| {
+                                            view_thoughts.update(cx, |this, cx| {
+                                                if !this.expanded_thoughts.remove(&msg_id) {
+                                                    this.expanded_thoughts.insert(msg_id);
+                                                }
+                                                cx.notify();
+                                            });
                                         })
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .size(px(7.0))
-                                                        .rounded_full()
-                                                        .bg(dot_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(theme.text_primary)
-                                                        .child(tc.title.clone()),
-                                                ),
-                                        )
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "{} Thinking ({thoughts_len} chars)",
+                                                    if thoughts_expanded { "▾" } else { "▸" }
+                                                )),
+                                        ),
+                                )
+                                .when(thoughts_expanded, |inner| {
+                                    inner.child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .border_t_1()
+                                            .border_color(theme.border_subtle)
+                                            .text_size(px(12.0))
+                                            .line_height(px(18.0))
+                                            .text_color(theme.text_muted)
+                                            .child(msg.thoughts.clone()),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!msg.tool_calls.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .children(msg.tool_calls.iter().map(|tc| {
+                                    let tool_key = format!("{msg_id}:{}", tc.id);
+                                    let is_expanded = self.expanded_tools.contains(&tool_key);
+                                    let has_detail = tc.detail.is_some();
+                                    let view_tool = view.clone();
+
+                                    let dot_color = match tc.status {
+                                        ToolCallState::Pending => theme.status_idle,
+                                        ToolCallState::InProgress => theme.status_attention,
+                                        ToolCallState::Completed => theme.status_running,
+                                        ToolCallState::Failed => theme.status_error,
+                                    };
+
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .rounded_sm()
+                                        .bg(theme.bg_app)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
                                         .child(
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "tool-card-{tool_key}"
+                                                )))
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .when(!tc.kind.is_empty(), |r| {
-                                                    r.child(tag(
-                                                        tc.kind.clone(),
-                                                        theme.bg_elevated,
-                                                        theme.text_muted,
-                                                        theme.border_subtle,
-                                                    ))
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .when(has_detail, |row| {
+                                                    let key = tool_key.clone();
+                                                    row.cursor_pointer()
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .on_click(move |_, _, cx| {
+                                                            view_tool.update(cx, |this, cx| {
+                                                                if !this
+                                                                    .expanded_tools
+                                                                    .remove(&key)
+                                                                {
+                                                                    this.expanded_tools
+                                                                        .insert(key.clone());
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
                                                 })
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(theme.text_muted)
-                                                        .child(if has_detail {
-                                                            format!(
-                                                                "{} {}",
-                                                                tc.status.label(),
-                                                                if is_expanded { "▾" } else { "▸" }
-                                                            )
-                                                        } else {
-                                                            tc.status.label().to_string()
-                                                        }),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .size(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(dot_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(theme.text_primary)
+                                                                .child(tc.title.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .when(!tc.kind.is_empty(), |r| {
+                                                            r.child(tag(
+                                                                tc.kind.clone(),
+                                                                theme.bg_elevated,
+                                                                theme.text_muted,
+                                                                theme.border_subtle,
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.text_muted)
+                                                                .child(if has_detail {
+                                                                    format!(
+                                                                        "{} {}",
+                                                                        tc.status.label(),
+                                                                        if is_expanded {
+                                                                            "▾"
+                                                                        } else {
+                                                                            "▸"
+                                                                        }
+                                                                    )
+                                                                } else {
+                                                                    tc.status.label().to_string()
+                                                                }),
+                                                        ),
                                                 ),
-                                        ),
-                                )
-                                .when(is_expanded, |card| {
-                                    card.when_some(tc.detail.clone(), |inner, detail| {
-                                        inner.child(
-                                            div()
-                                                .px(px(10.0))
-                                                .py(px(8.0))
-                                                .border_t_1()
-                                                .border_color(theme.border_subtle)
-                                                .bg(theme.bg_terminal)
-                                                .text_size(px(11.0))
-                                                .line_height(px(16.0))
-                                                .text_color(theme.text_secondary)
-                                                .child(detail),
                                         )
-                                    })
-                                })
-                        })),
-                )
-            })
-            .child(if msg.text.is_empty() && msg.is_streaming {
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child("Waiting for agent response…")
-            } else if !msg.text.is_empty() {
-                div()
-                    .text_size(px(13.0))
-                    .line_height(px(20.0))
-                    .text_color(if msg.role == ChatMessageRole::Error {
-                        theme.diff_del_text
-                    } else if msg.role == ChatMessageRole::System {
-                        theme.text_secondary
-                    } else {
-                        theme.text_primary
+                                        .when(is_expanded, |card| {
+                                            card.when_some(tc.detail.clone(), |inner, detail| {
+                                                inner.child(
+                                                    div()
+                                                        .px(px(10.0))
+                                                        .py(px(8.0))
+                                                        .border_t_1()
+                                                        .border_color(theme.border_subtle)
+                                                        .bg(theme.bg_terminal)
+                                                        .text_size(px(11.0))
+                                                        .line_height(px(16.0))
+                                                        .text_color(theme.text_secondary)
+                                                        .child(detail),
+                                                )
+                                            })
+                                        })
+                                })),
+                        )
                     })
-                    .child(msg.text)
-            } else {
+                    .child(if msg.text.is_empty() && msg.is_streaming {
+                        div().child(Self::render_typing_dots(msg_id, theme))
+                    } else if !msg.text.is_empty() {
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(21.0))
+                            .text_color(theme.text_primary)
+                            .child(msg.text)
+                    } else {
+                        div()
+                    })
+                    .when_some(stop_note, |el, note| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(note),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_typing_dots(id_prefix: Uuid, theme: Theme) -> impl IntoElement {
+        let dot_color = theme.text_secondary;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(18.0))
+            .px(px(2.0))
+            .children((0..3).map(move |idx| {
+                let phase = idx as f32 * 0.22;
                 div()
-            })
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(dot_color)
+                    .with_animation(
+                        SharedString::from(format!("typing-dot-{id_prefix}-{idx}")),
+                        Animation::new(Duration::from_millis(1050)).repeat(),
+                        move |dot, delta| {
+                            let t = (delta - phase).rem_euclid(1.0);
+                            let wave = if t < 0.45 {
+                                (t / 0.45 * std::f32::consts::PI).sin()
+                            } else {
+                                0.0
+                            };
+                            dot.opacity(0.3 + 0.7 * wave).mt(px(-3.5 * wave))
+                        },
+                    )
+            }))
     }
 
     fn render_diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3333,6 +3564,15 @@ impl Render for OrchestratorShell {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_modal))
             .on_action(cx.listener(Self::close_window))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.permission_menu_open {
+                        this.permission_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

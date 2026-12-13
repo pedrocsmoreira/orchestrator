@@ -1,3 +1,4 @@
+mod icons;
 mod launchers;
 mod modals;
 mod settings;
@@ -6,6 +7,7 @@ mod terminal_view;
 mod theme;
 mod ui;
 
+use crate::icons::Icons;
 use crate::shell::{OrchestratorShell, Quit, bind_shell_keys};
 use crate::terminal_view::bind_terminal_keys;
 use crate::ui::bind_text_input_keys;
@@ -17,7 +19,7 @@ use orchestrator_host::LocalHost;
 use std::sync::Arc;
 
 fn main() {
-    application().run(|cx: &mut App| {
+    application().with_assets(Icons).run(|cx: &mut App| {
         bind_shell_keys(cx);
         bind_text_input_keys(cx);
         bind_terminal_keys(cx);

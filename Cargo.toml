@@ -17,6 +17,7 @@ license = "MIT"
 [workspace.dependencies]
 agent-client-protocol = { version = "5.9.0", features = ["process"] }
 alacritty_terminal = "0.26.0"
+anyhow = "1"
 async-channel = "2.5.0"
 async-process = "2.6.0"
 async-trait = "0.1"
