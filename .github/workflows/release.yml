@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump mode (ignored if custom_version is set)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      custom_version:
+        description: "Explicit version override (e.g. 1.0.0 — optional)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  plan:
+    name: Compute Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      bump: ${{ steps.version.outputs.bump }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Detect merged PR labels
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LABELS="$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" \
+            --jq '[.[0].labels[]?.name] | join(",")' 2>/dev/null || true)"
+          echo "labels=${LABELS}" >> "$GITHUB_OUTPUT"
+          echo "Detected PR labels: ${LABELS:-<none>}"
+
+      - name: Compute next SemVer & release notes
+        id: version
+        run: |
+          OVERRIDE="${{ inputs.custom_version || inputs.bump || 'auto' }}"
+          python3 scripts/next_version.py \
+            --labels "${{ steps.pr.outputs.labels }}" \
+            --override "$OVERRIDE" \
+            --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+            --write-github-output "$GITHUB_OUTPUT" \
+            --notes-file release_notes.md
+
+      - name: Upload release notes
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_notes.md
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS (arm64)
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary & updater signing tool
+        env:
+          ORCHESTRATOR_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cargo build --release -p orchestrator-app
+          cargo build --release -p orchestrator-updater --bin updater-sign
+
+      - name: Package Orchestrator.app, tarball & DMG
+        run: |
+          ./scripts/package_macos_dmg.sh \
+            "${{ needs.plan.outputs.version }}" \
+            target/release/orchestrator-app \
+            dist \
+            arm64
+
+      - name: Sign auto-update archive & generate latest.json
+        env:
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [[ -z "${UPDATER_SIGNING_KEY}" ]]; then
+            echo "ERROR: UPDATER_SIGNING_KEY repository secret is not configured." >&2
+            echo "Run 'cargo run -p orchestrator-updater --bin updater-sign -- keygen' and add UPDATER_SIGNING_KEY under Settings -> Secrets and variables -> Actions." >&2
+            exit 1
+          fi
+
+          PUB_DATE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          TARBALL_NAME="Orchestrator-v${VERSION}-macos-arm64.app.tar.gz"
+          DMG_NAME="Orchestrator-v${VERSION}-macos-arm64.dmg"
+
+          ./target/release/updater-sign manifest \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --pub-date "${PUB_DATE}" \
+            --notes-file release-notes/release_notes.md \
+            --platform "macos-arm64" \
+            --file "dist/${TARBALL_NAME}" \
+            --url "${REPO_URL}/releases/download/${TAG}/${TARBALL_NAME}" \
+            --dmg-url "${REPO_URL}/releases/download/${TAG}/${DMG_NAME}" \
+            --output "dist/latest.json"
+
+          # Self-verify that the signed archive and latest.json match the compiled-in production public key.
+          ./target/release/updater-sign verify \
+            --file "dist/${TARBALL_NAME}" \
+            --manifest "dist/latest.json" \
+            --platform "macos-arm64" \
+            --embedded
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-release
+          path: dist/*
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [plan, build-macos]
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-release
+          path: artifacts
+
+      - name: Validate latest.json manifest
+        run: |
+          test -f artifacts/latest.json
+          python3 -m json.tool artifacts/latest.json >/dev/null
+          echo "Validated artifacts/latest.json"
+
+      - name: Create GitHub Release & Tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists; skipping duplicate release."
+            exit 0
+          fi
+          gh release create "${TAG}" \
+            --target "${{ github.sha }}" \
+            --title "Orchestrator ${TAG}" \
+            --notes-file release-notes/release_notes.md \
+            artifacts/*
