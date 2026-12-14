@@ -16,10 +16,10 @@ permissions:
 jobs:
   test-and-build-macos:
     name: Test & Build (macOS)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Run release script unit tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v

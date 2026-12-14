@@ -8,7 +8,7 @@ Orchestrator uses automated Semantic Versioning, Ed25519-signed auto-update arch
 
 | Workflow | File | Trigger | Purpose |
 |---|---|---|---|
-| **CI** | `.github/workflows/ci.yml` | PRs & pushes to `main` | Runs release-script unit tests, `cargo test --workspace`, and `cargo build -p orchestrator-app` on macOS Apple Silicon (`macos-14`). |
+| **CI** | `.github/workflows/ci.yml` | PRs & pushes to `main` | Runs release-script unit tests, `cargo test --workspace`, and `cargo build -p orchestrator-app` on macOS Apple Silicon (`macos-15`). |
 | **Release** | `.github/workflows/release.yml` | PR merges to `main` & manual `workflow_dispatch` | Computes the next SemVer version, stamps `ORCHESTRATOR_VERSION`, packages `Orchestrator.app` into both `.dmg` and `.app.tar.gz`, signs the tarball with Ed25519 to produce `latest.json`, self-verifies against the compiled-in public key, and publishes a GitHub Release. |
 
 ---
