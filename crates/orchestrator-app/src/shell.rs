@@ -4392,6 +4392,7 @@ impl OrchestratorShell {
                     .flex_col()
                     .gap(px(8.0))
                     .max_w(px(680.0))
+                    .min_w_0()
                     .px(px(14.0))
                     .py(px(10.0))
                     .rounded_xl()
@@ -4455,12 +4456,24 @@ impl OrchestratorShell {
                             div()
                                 .flex()
                                 .flex_col()
+                                .w_full()
+                                .min_w_0()
                                 .gap(px(6.0))
                                 .children(msg.tool_calls.iter().map(|tc| {
                                     let tool_key = format!("{msg_id}:{}", tc.id);
                                     let is_expanded = self.expanded_tools.contains(&tool_key);
                                     let has_detail = tc.detail.is_some();
                                     let view_tool = view.clone();
+                                    let title_text = if tc.title.contains(['\n', '\r']) {
+                                        tc.title
+                                            .lines()
+                                            .map(str::trim)
+                                            .filter(|l| !l.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    } else {
+                                        tc.title.clone()
+                                    };
 
                                     let dot_color = match tc.status {
                                         ToolCallState::Pending => theme.status_idle,
@@ -4472,6 +4485,9 @@ impl OrchestratorShell {
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .rounded_sm()
                                         .bg(theme.bg_app)
                                         .border_1()
@@ -4482,6 +4498,8 @@ impl OrchestratorShell {
                                                     "tool-card-{tool_key}"
                                                 )))
                                                 .flex()
+                                                .w_full()
+                                                .min_w_0()
                                                 .items_center()
                                                 .justify_between()
                                                 .gap(px(8.0))
@@ -4507,25 +4525,32 @@ impl OrchestratorShell {
                                                 .child(
                                                     div()
                                                         .flex()
+                                                        .flex_auto()
                                                         .items_center()
                                                         .gap(px(6.0))
                                                         .min_w_0()
+                                                        .overflow_hidden()
                                                         .child(
                                                             div()
+                                                                .flex_none()
                                                                 .size(px(7.0))
                                                                 .rounded_full()
                                                                 .bg(dot_color),
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_auto()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_size(px(12.0))
                                                                 .text_color(theme.text_primary)
-                                                                .child(tc.title.clone()),
+                                                                .child(title_text),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex()
+                                                        .flex_none()
                                                         .items_center()
                                                         .gap(px(6.0))
                                                         .when(!tc.kind.is_empty(), |r| {
@@ -4538,6 +4563,7 @@ impl OrchestratorShell {
                                                         })
                                                         .child(
                                                             div()
+                                                                .whitespace_nowrap()
                                                                 .text_size(px(11.0))
                                                                 .text_color(theme.text_muted)
                                                                 .child(if has_detail {
@@ -4560,6 +4586,8 @@ impl OrchestratorShell {
                                             card.when_some(tc.detail.clone(), |inner, detail| {
                                                 inner.child(
                                                     div()
+                                                        .w_full()
+                                                        .min_w_0()
                                                         .px(px(10.0))
                                                         .py(px(8.0))
                                                         .border_t_1()
