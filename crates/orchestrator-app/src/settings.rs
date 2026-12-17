@@ -1463,6 +1463,8 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap(px(10.0))
             .p(px(14.0))
             .rounded_md()
@@ -1567,10 +1569,14 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_col()
+                    .w_full()
+                    .min_w_0()
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
@@ -1583,6 +1589,8 @@ impl SettingsView {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap(px(3.0))
                                     .child(
                                         div()
@@ -1600,6 +1608,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_none()
                                     .items_center()
                                     .gap(px(8.0))
                                     .when_some(dmg_url, |el, url| {
@@ -1746,10 +1755,14 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_col()
+                    .w_full()
+                    .min_w_0()
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
@@ -1817,10 +1830,14 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_col()
+                    .w_full()
+                    .min_w_0()
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
@@ -1877,6 +1894,8 @@ impl SettingsView {
                 let view_retry = cx.entity();
                 div()
                     .flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
@@ -1924,6 +1943,8 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap(px(16.0))
             .child(
                 div()
@@ -1946,6 +1967,8 @@ impl SettingsView {
             .child(
                 div()
                     .flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
@@ -1958,6 +1981,8 @@ impl SettingsView {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(3.0))
                             .child(
                                 div()
@@ -1994,6 +2019,8 @@ impl SettingsView {
             .child(
                 div()
                     .flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
@@ -2140,6 +2167,7 @@ impl Render for SettingsView {
                             .flex()
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .child(
                                 div()
                                     .flex()
@@ -2209,6 +2237,7 @@ impl Render for SettingsView {
                                     .id("settings-body-scroll")
                                     .flex_1()
                                     .min_h_0()
+                                    .min_w_0()
                                     .overflow_y_scroll()
                                     .p(px(20.0))
                                     .child(match self.active_tab {
