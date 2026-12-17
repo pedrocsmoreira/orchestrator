@@ -36,7 +36,7 @@ use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
     DiffBundle, DiffLineKind, FileChangeStatus, HostInfo, PendingPermission, PermissionMode,
     ProjectId, ProjectSummary, SessionConfigCategory, SessionEvent, SessionSelectOption,
-    TerminalId, TerminalSummary, ToolCallState, TurnCheckpoint, UpdateStatus,
+    TerminalId, TerminalSummary, ToolCallState, TurnCheckpoint, UpdateStatus, display_version,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -198,6 +198,8 @@ pub struct OrchestratorShell {
     update_status: UpdateStatus,
     auto_download_on_available: bool,
     boot_auto_restart_pending: bool,
+    boot_update_splash: bool,
+    update_banner_dismissed_version: Option<String>,
 }
 
 impl OrchestratorShell {
@@ -358,6 +360,8 @@ impl OrchestratorShell {
             update_status: initial_update_status,
             auto_download_on_available: auto_update_enabled,
             boot_auto_restart_pending: auto_update_enabled,
+            boot_update_splash: !needs_onboarding,
+            update_banner_dismissed_version: None,
         };
 
         if needs_onboarding {
@@ -367,10 +371,33 @@ impl OrchestratorShell {
             let _ = shell.host.connect_session_sync(sid);
         }
 
-        // Always check for updates on app boot (non-blocking, silent if offline).
-        // When `updates.auto_update` is enabled, `handle_update_status` automatically
-        // downloads, verifies, and applies/restarts on boot if no agents are active.
-        let _ = shell.host.check_for_updates_async(true);
+        // Always check for updates on app boot while showing the boot update splash.
+        // Pass `silent_on_error = false` so any failure is recorded for Settings -> Updates
+        // while `handle_update_status` automatically dismisses the splash if offline.
+        let _ = shell.host.check_for_updates_async(false);
+
+        // Safety timeout: never trap the user on the boot splash if the network hangs.
+        if !needs_onboarding {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(4))
+                    .await;
+                let _ = cx.update(|cx| {
+                    this.update(cx, |shell, cx| {
+                        if shell.boot_update_splash
+                            && matches!(
+                                shell.update_status,
+                                UpdateStatus::Idle | UpdateStatus::Checking
+                            )
+                        {
+                            shell.boot_update_splash = false;
+                            cx.notify();
+                        }
+                    })
+                });
+            })
+            .detach();
+        }
 
         // Periodic 6-hour background re-check (stages quietly if auto-update is enabled,
         // never force-restarting mid-session).
@@ -1501,7 +1528,6 @@ impl OrchestratorShell {
             }
             UpdateStatus::ReadyToRestart { .. } => {
                 let should_boot_restart = self.boot_auto_restart_pending
-                    && self.config.updates.auto_update
                     && self.onboarding_wizard.is_none()
                     && !self.host.has_active_agents()
                     && self.host.update_install_target().can_self_replace();
@@ -1512,10 +1538,51 @@ impl OrchestratorShell {
                     return;
                 }
             }
-            UpdateStatus::UpToDate { .. }
-            | UpdateStatus::Idle
-            | UpdateStatus::FallbackRequired { .. }
-            | UpdateStatus::Error { .. } => {
+            UpdateStatus::UpToDate { .. } => {
+                self.auto_download_on_available = false;
+                self.boot_auto_restart_pending = false;
+                if self.boot_update_splash {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(450))
+                            .await;
+                        let _ = cx.update(|cx| {
+                            this.update(cx, |shell, cx| {
+                                if shell.boot_update_splash
+                                    && matches!(shell.update_status, UpdateStatus::UpToDate { .. })
+                                {
+                                    shell.boot_update_splash = false;
+                                    cx.notify();
+                                }
+                            })
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UpdateStatus::Error { .. } => {
+                self.auto_download_on_available = false;
+                self.boot_auto_restart_pending = false;
+                if self.boot_update_splash {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(900))
+                            .await;
+                        let _ = cx.update(|cx| {
+                            this.update(cx, |shell, cx| {
+                                if shell.boot_update_splash
+                                    && matches!(shell.update_status, UpdateStatus::Error { .. })
+                                {
+                                    shell.boot_update_splash = false;
+                                    cx.notify();
+                                }
+                            })
+                        });
+                    })
+                    .detach();
+                }
+            }
+            UpdateStatus::Idle | UpdateStatus::FallbackRequired { .. } => {
                 self.auto_download_on_available = false;
                 self.boot_auto_restart_pending = false;
             }
@@ -1557,6 +1624,7 @@ impl OrchestratorShell {
             }
             Err(err) => {
                 self.active_modal = None;
+                self.boot_update_splash = false;
                 self.set_error_notice(err.to_string(), cx);
             }
         }
@@ -2642,6 +2710,842 @@ impl OrchestratorShell {
             | UpdateStatus::UpToDate { .. }
             | UpdateStatus::Error { .. } => None,
         }
+    }
+
+    fn render_boot_update_splash(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let view = cx.entity();
+        let is_dev_build = self.host.update_install_target().is_dev_build();
+        let is_busy = matches!(
+            self.update_status,
+            UpdateStatus::Idle
+                | UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Verifying { .. }
+        );
+
+        let icon_badge = div()
+            .id("boot-update-icon-badge")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(46.0))
+            .rounded_xl()
+            .bg(theme.accent_soft)
+            .border_1()
+            .border_color(theme.accent)
+            .child(
+                svg()
+                    .path(ICON_UPDATE)
+                    .size(px(22.0))
+                    .text_color(theme.accent),
+            );
+
+        let icon_el = if is_busy {
+            icon_badge
+                .with_animation(
+                    "boot-update-icon-pulse",
+                    Animation::new(Duration::from_millis(1400)).repeat(),
+                    |el, delta| {
+                        let wave = (delta * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                        el.opacity(0.6 + 0.4 * wave)
+                    },
+                )
+                .into_any_element()
+        } else {
+            icon_badge.into_any_element()
+        };
+
+        let status_body: gpui::AnyElement = match &self.update_status {
+            UpdateStatus::Idle | UpdateStatus::Checking => {
+                let view_skip = view.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Self::render_typing_dots(Uuid::nil(), theme))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Checking for updates…"),
+                            ),
+                    )
+                    .child(button(
+                        "boot-update-skip-btn",
+                        "Skip",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_skip.update(cx, |this, cx| {
+                                this.boot_update_splash = false;
+                                this.boot_auto_restart_pending = false;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+
+            UpdateStatus::UpToDate { current_version } => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(theme.status_running),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme.diff_add_text)
+                        .child(format!("You're up to date (v{current_version})")),
+                )
+                .into_any_element(),
+
+            UpdateStatus::Error { .. } => {
+                let view_continue = view.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_muted)
+                            .child("Couldn't check for updates — continuing…"),
+                    )
+                    .child(button(
+                        "boot-update-err-continue-btn",
+                        "Continue",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_continue.update(cx, |this, cx| {
+                                this.boot_update_splash = false;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+
+            UpdateStatus::Available { update } => {
+                let version = update.version.clone();
+                let update_for_dl = update.clone();
+                let view_dl = view.clone();
+                let view_notes = view.clone();
+                let view_later = view.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("Update v{version} Available")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("A signed release is ready to download and install."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .child(button(
+                                "boot-update-now-btn",
+                                "Update Now",
+                                ButtonVariant::Primary,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_dl.update(cx, |this, cx| {
+                                        this.boot_auto_restart_pending = true;
+                                        let _ = this.host.download_update_async(update_for_dl.clone());
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "boot-update-notes-btn",
+                                "View Notes",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |window, cx| {
+                                    view_notes.update(cx, |this, cx| {
+                                        this.boot_update_splash = false;
+                                        this.boot_auto_restart_pending = false;
+                                        this.open_settings_modal_on_tab(
+                                            SettingsTab::Updates,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "boot-update-later-btn",
+                                "Later",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_later.update(cx, |this, cx| {
+                                        this.boot_update_splash = false;
+                                        this.boot_auto_restart_pending = false;
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            }
+
+            UpdateStatus::Downloading {
+                update,
+                total_bytes,
+                ..
+            } => {
+                let pct = self.update_status.download_percent().unwrap_or(0);
+                let has_total = total_bytes.is_some_and(|t| t > 0);
+                let fraction = if has_total {
+                    (pct as f32 / 100.0).clamp(0.03, 1.0)
+                } else {
+                    0.35
+                };
+                let label = if has_total {
+                    format!("Downloading v{}… {pct}%", update.version)
+                } else {
+                    format!("Downloading v{}…", update.version)
+                };
+                let view_bg = view.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(theme.bg_elevated)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fraction))
+                                    .rounded_full()
+                                    .bg(theme.accent),
+                            ),
+                    )
+                    .child(button(
+                        "boot-update-bg-btn",
+                        "Continue in Background",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_bg.update(cx, |this, cx| {
+                                this.boot_update_splash = false;
+                                this.boot_auto_restart_pending = false;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+
+            UpdateStatus::Verifying { update } => {
+                let view_bg = view.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Self::render_typing_dots(Uuid::nil(), theme))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("Verifying v{} signature…", update.version)),
+                            ),
+                    )
+                    .child(button(
+                        "boot-update-verify-bg-btn",
+                        "Continue in Background",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        &theme,
+                        move |_, cx| {
+                            view_bg.update(cx, |this, cx| {
+                                this.boot_update_splash = false;
+                                this.boot_auto_restart_pending = false;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+
+            UpdateStatus::ReadyToRestart { update, .. } => {
+                let version = update.version.clone();
+                if is_dev_build {
+                    let view_cont = view.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme.diff_add_text)
+                                .child(format!("Update v{version} Verified & Staged")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child("Dev build detected — in-place replacement is disabled."),
+                        )
+                        .child(button(
+                            "boot-update-dev-continue-btn",
+                            "Continue",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_cont.update(cx, |this, cx| {
+                                    this.boot_update_splash = false;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .into_any_element()
+                } else {
+                    let view_restart = view.clone();
+                    let view_later = view.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(theme.diff_add_text)
+                                .child(if self.boot_auto_restart_pending {
+                                    format!("Installing v{version} & restarting…")
+                                } else {
+                                    format!("Update v{version} is ready to install")
+                                }),
+                        )
+                        .when(!self.boot_auto_restart_pending, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(button(
+                                        "boot-update-restart-btn",
+                                        "Restart to Update",
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Sm,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_restart.update(cx, |this, cx| {
+                                                this.request_restart_to_update(cx);
+                                            });
+                                        },
+                                    ))
+                                    .child(button(
+                                        "boot-update-ready-later-btn",
+                                        "Later",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        &theme,
+                                        move |_, cx| {
+                                            view_later.update(cx, |this, cx| {
+                                                this.boot_update_splash = false;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            )
+                        })
+                        .into_any_element()
+                }
+            }
+
+            UpdateStatus::FallbackRequired {
+                update,
+                fallback_url,
+                ..
+            } => {
+                let url = fallback_url.clone();
+                let view_dmg = view.clone();
+                let view_cont = view.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.status_attention)
+                            .child(format!("Manual install required for v{}", update.version)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(button(
+                                "boot-update-dmg-btn",
+                                "Download DMG",
+                                ButtonVariant::Primary,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_dmg.update(cx, |this, cx| {
+                                        let _ = this.host.open_fallback_download_sync(&url);
+                                        this.boot_update_splash = false;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                "boot-update-fallback-later-btn",
+                                "Continue",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                &theme,
+                                move |_, cx| {
+                                    view_cont.update(cx, |this, cx| {
+                                        this.boot_update_splash = false;
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("boot-update-splash")
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .bg(theme.bg_app)
+            .text_color(theme.text_primary)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                this.boot_update_splash = false;
+                this.boot_auto_restart_pending = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(18.0))
+                    .w(px(400.0))
+                    .max_w(gpui::relative(0.9))
+                    .px(px(28.0))
+                    .py(px(30.0))
+                    .rounded_xl()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .shadow_lg()
+                    .child(icon_el)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Orchestrator"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(display_version()),
+                            ),
+                    )
+                    .child(status_body),
+            )
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = self.theme;
+        let view = cx.entity();
+        let is_dev_build = self.host.update_install_target().is_dev_build();
+
+        if let Some(info) = self.update_status.update_info()
+            && !matches!(
+                self.update_status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. }
+            )
+            && self.update_banner_dismissed_version.as_deref() == Some(info.version.as_str())
+        {
+            return None;
+        }
+
+        let (bg, border, icon_color, message, actions): (
+            gpui::Hsla,
+            gpui::Hsla,
+            gpui::Hsla,
+            String,
+            gpui::AnyElement,
+        ) = match &self.update_status {
+            UpdateStatus::Available { update } => {
+                let version = update.version.clone();
+                let update_for_dl = update.clone();
+                let ver_dismiss = version.clone();
+                let view_dl = view.clone();
+                let view_notes = view.clone();
+                let view_dismiss = view.clone();
+                (
+                    theme.accent_soft,
+                    theme.accent,
+                    theme.accent,
+                    format!("Orchestrator v{version} is available."),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(button(
+                            "update-banner-now-btn",
+                            "Update Now",
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_dl.update(cx, |this, cx| {
+                                    let _ = this.host.download_update_async(update_for_dl.clone());
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(button(
+                            "update-banner-notes-btn",
+                            "Details",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |window, cx| {
+                                view_notes.update(cx, |this, cx| {
+                                    this.open_settings_modal_on_tab(
+                                        SettingsTab::Updates,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .child(button(
+                            "update-banner-dismiss-btn",
+                            "×",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_dismiss.update(cx, |this, cx| {
+                                    this.update_banner_dismissed_version =
+                                        Some(ver_dismiss.clone());
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::Downloading {
+                update,
+                total_bytes,
+                ..
+            } => {
+                let pct = self.update_status.download_percent().unwrap_or(0);
+                let has_total = total_bytes.is_some_and(|t| t > 0);
+                let fraction = if has_total {
+                    (pct as f32 / 100.0).clamp(0.03, 1.0)
+                } else {
+                    0.35
+                };
+                let label = if has_total {
+                    format!("Downloading Orchestrator v{}… {pct}%", update.version)
+                } else {
+                    format!("Downloading Orchestrator v{}…", update.version)
+                };
+                let view_details = view.clone();
+                (
+                    theme.bg_panel,
+                    theme.border_default,
+                    theme.accent,
+                    label,
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(theme.bg_elevated)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(fraction))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .child(button(
+                            "update-banner-dl-details-btn",
+                            "Details",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |window, cx| {
+                                view_details.update(cx, |this, cx| {
+                                    this.open_settings_modal_on_tab(
+                                        SettingsTab::Updates,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::Verifying { update } => (
+                theme.bg_panel,
+                theme.border_default,
+                theme.accent,
+                format!("Verifying Orchestrator v{} signature…", update.version),
+                div().into_any_element(),
+            ),
+
+            UpdateStatus::ReadyToRestart { update, .. } => {
+                let version = update.version.clone();
+                let ver_dismiss = version.clone();
+                let view_action = view.clone();
+                let view_dismiss = view.clone();
+                (
+                    theme.diff_add_bg,
+                    theme.status_running,
+                    theme.status_running,
+                    if is_dev_build {
+                        format!("Orchestrator v{version} verified & staged (dev build).")
+                    } else {
+                        format!("Orchestrator v{version} is ready to install.")
+                    },
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(button(
+                            "update-banner-restart-btn",
+                            if is_dev_build {
+                                "Details"
+                            } else {
+                                "Restart to Update"
+                            },
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |window, cx| {
+                                view_action.update(cx, |this, cx| {
+                                    if is_dev_build {
+                                        this.open_settings_modal_on_tab(
+                                            SettingsTab::Updates,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.request_restart_to_update(cx);
+                                    }
+                                });
+                            },
+                        ))
+                        .child(button(
+                            "update-banner-ready-dismiss-btn",
+                            "×",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_dismiss.update(cx, |this, cx| {
+                                    this.update_banner_dismissed_version =
+                                        Some(ver_dismiss.clone());
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::FallbackRequired {
+                update,
+                fallback_url,
+                ..
+            } => {
+                let version = update.version.clone();
+                let ver_dismiss = version.clone();
+                let url = fallback_url.clone();
+                let view_dmg = view.clone();
+                let view_dismiss = view.clone();
+                (
+                    theme.bg_panel,
+                    theme.status_attention,
+                    theme.status_attention,
+                    format!("Orchestrator v{version} is available (manual install required)."),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(button(
+                            "update-banner-dmg-btn",
+                            "Download DMG",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_dmg.update(cx, |this, _cx| {
+                                    let _ = this.host.open_fallback_download_sync(&url);
+                                });
+                            },
+                        ))
+                        .child(button(
+                            "update-banner-fallback-dismiss-btn",
+                            "×",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            &theme,
+                            move |_, cx| {
+                                view_dismiss.update(cx, |this, cx| {
+                                    this.update_banner_dismissed_version =
+                                        Some(ver_dismiss.clone());
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            }
+
+            UpdateStatus::Idle
+            | UpdateStatus::Checking
+            | UpdateStatus::UpToDate { .. }
+            | UpdateStatus::Error { .. } => return None,
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(6.0))
+                .bg(bg)
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg()
+                                .path(ICON_UPDATE)
+                                .size(px(14.0))
+                                .flex_none()
+                                .text_color(icon_color),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(message),
+                        ),
+                )
+                .child(actions)
+                .into_any_element(),
+        )
     }
 
     fn render_confirm_update_restart_modal(
@@ -6046,6 +6950,10 @@ impl Render for OrchestratorShell {
                 .into_any_element();
         }
 
+        if self.boot_update_splash {
+            return self.render_boot_update_splash(cx).into_any_element();
+        }
+
         let has_active_session = self.active_session_id.is_some();
 
         if has_active_session {
@@ -6113,6 +7021,7 @@ impl Render for OrchestratorShell {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(self.render_header(cx))
+            .when_some(self.render_update_banner(cx), |el, banner| el.child(banner))
             .child(
                 // Main horizontal split: Sidebar | (Workspace Home OR Active Workspace + Terminal) | Diff Review
                 div()
