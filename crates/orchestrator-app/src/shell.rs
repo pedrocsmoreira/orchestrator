@@ -20,15 +20,17 @@ use crate::theme::{
     TERMINAL_MIN_HEIGHT, Theme,
 };
 use crate::ui::{
-    ButtonSize, ButtonVariant, TabOption, TextArea, TextAreaEvent, TextInput, TextInputEvent,
-    button, icon_button, mode_badge, render_markdown, status_badge, tab_bar, tag,
+    ButtonSize, ButtonVariant, PreparedMarkdown, TabOption, TextArea, TextAreaEvent, TextInput,
+    TextInputEvent, button, icon_button, mode_badge, render_markdown, render_prepared_markdown,
+    status_badge, tab_bar, tag,
 };
 use gpui::{
     Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollEvent, ScrollHandle, SharedString, Window, actions, div, prelude::*, px, rgb, rgba, svg,
+    ScrollEvent, ScrollHandle, SharedString, Window, actions, div, point, prelude::*, px, rgb,
+    rgba, svg,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
@@ -107,6 +109,35 @@ struct NoticeBanner {
     message: SharedString,
 }
 
+const STREAM_TICK_INTERVAL: Duration = Duration::from_millis(16);
+const STREAM_PACE_MODE: StreamPaceMode = StreamPaceMode::Word;
+const MAX_WORD_STEP_CHARS: usize = 18;
+const WORD_DELIMITER_BREAK_MIN_CHARS: usize = 12;
+const EVENT_BATCH_LIMIT: usize = 256;
+const SMOOTH_SCROLL_SETTLE_TICKS: u8 = 3;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamPaceMode {
+    Word,
+    Char,
+}
+
+#[derive(Debug, Clone)]
+struct StreamCursorState {
+    session_id: AgentSessionId,
+    /// Displayed byte offset into `ChatMessage.text` (always a valid UTF-8 char boundary).
+    displayed_bytes: usize,
+    /// Fractional step accumulator for smooth sub-frame / multi-frame cadence.
+    step_budget: f32,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMarkdown {
+    prepared: PreparedMarkdown,
+    is_final: bool,
+}
+
 #[derive(Clone)]
 struct TerminalTabEntry {
     summary: TerminalSummary,
@@ -132,7 +163,12 @@ pub struct OrchestratorShell {
     chat_scroll_handle: ScrollHandle,
     chat_auto_scroll: bool,
     chat_scroll_pending: bool,
+    chat_smooth_scroll_active: bool,
+    chat_scroll_settle_ticks: u8,
     chat_user_scrolled: bool,
+    stream_cursors: HashMap<Uuid, StreamCursorState>,
+    stream_anim_running: bool,
+    markdown_cache: HashMap<Uuid, CachedMarkdown>,
     copied_code_block: Option<(String, u64)>,
     copy_feedback_nonce: u64,
 
@@ -222,12 +258,28 @@ impl OrchestratorShell {
         .detach();
 
         // Subscribe to real-time ACP & worktree events from LocalHost.
+        // Coalesce bursts of immediately-queued events before triggering a single UI update.
         let events_rx = host.subscribe_events();
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = events_rx.recv().await {
+            while let Ok(first) = events_rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < EVENT_BATCH_LIMIT {
+                    match events_rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
                 let updated = cx.update(|cx| {
                     this.update(cx, |shell, cx| {
-                        shell.apply_host_event(event, cx);
+                        let mut should_notify = false;
+                        for event in batch {
+                            if shell.apply_host_event(event, cx) {
+                                should_notify = true;
+                            }
+                        }
+                        if should_notify {
+                            cx.notify();
+                        }
                     })
                 });
                 if updated.is_err() {
@@ -276,7 +328,12 @@ impl OrchestratorShell {
             chat_scroll_handle: ScrollHandle::new(),
             chat_auto_scroll: true,
             chat_scroll_pending: active_session_id.is_some(),
+            chat_smooth_scroll_active: false,
+            chat_scroll_settle_ticks: 0,
             chat_user_scrolled: false,
+            stream_cursors: HashMap::new(),
+            stream_anim_running: false,
+            markdown_cache: HashMap::new(),
             copied_code_block: None,
             copy_feedback_nonce: 0,
             focus_handle: cx.focus_handle(),
@@ -375,7 +432,9 @@ impl OrchestratorShell {
         self.composer.focus_handle(cx)
     }
 
-    fn apply_host_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
+    /// Applies a single host event and returns `true` if `OrchestratorShell` should re-render.
+    fn apply_host_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) -> bool {
+        let mut should_notify = true;
         match event {
             SessionEvent::StatusChanged { session_id, status } => {
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -418,8 +477,12 @@ impl OrchestratorShell {
                 session_id,
                 message,
             } => {
+                let is_active = self.active_session_id == Some(session_id);
+                let msg_id = message.id;
+                let is_streaming = message.is_streaming;
+                let initial_len = message.text.len();
                 let list = self.messages.entry(session_id).or_default();
-                if !list.iter().any(|m| m.id == message.id) {
+                if !list.iter().any(|m| m.id == msg_id) {
                     if message.role == ChatMessageRole::System {
                         let insert_pos = list
                             .iter()
@@ -430,9 +493,21 @@ impl OrchestratorShell {
                     } else {
                         list.push(message);
                     }
+                    if is_active && is_streaming {
+                        self.stream_cursors.insert(
+                            msg_id,
+                            StreamCursorState {
+                                session_id,
+                                displayed_bytes: initial_len,
+                                step_budget: if initial_len == 0 { 1.0 } else { 0.0 },
+                            },
+                        );
+                    }
                 }
-                if self.active_session_id == Some(session_id) {
-                    self.scroll_chat_to_bottom_if_sticky();
+                if is_active {
+                    self.request_smooth_scroll_if_sticky(cx);
+                } else {
+                    should_notify = false;
                 }
             }
             SessionEvent::AssistantTextDelta {
@@ -440,13 +515,57 @@ impl OrchestratorShell {
                 message_id,
                 delta,
             } => {
+                let is_active = self.active_session_id == Some(session_id);
+                let mut prev_len = 0;
+                let mut new_len = 0;
+                let mut found = false;
                 if let Some(list) = self.messages.get_mut(&session_id)
                     && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
                 {
+                    prev_len = msg.text.len();
                     msg.text.push_str(&delta);
+                    new_len = msg.text.len();
+                    found = true;
                 }
-                if self.active_session_id == Some(session_id) {
-                    self.scroll_chat_to_bottom_if_sticky();
+
+                if is_active && found && new_len > prev_len {
+                    let cursor = self
+                        .stream_cursors
+                        .entry(message_id)
+                        .or_insert_with(|| StreamCursorState {
+                            session_id,
+                            displayed_bytes: prev_len,
+                            step_budget: if prev_len == 0 { 1.0 } else { 0.0 },
+                        });
+                    // Reveal the very first word immediately so there is zero first-token delay.
+                    if cursor.displayed_bytes == 0 {
+                        if let Some(list) = self.messages.get(&session_id)
+                            && let Some(msg) = list.iter().find(|m| m.id == message_id)
+                        {
+                            let next =
+                                advance_stream_cursor(&msg.text, 0, STREAM_PACE_MODE, 1);
+                            if next > 0 {
+                                cursor.displayed_bytes = next;
+                                cursor.step_budget = 0.0;
+                                self.request_smooth_scroll_if_sticky(cx);
+                                should_notify = true;
+                            } else {
+                                should_notify = false;
+                            }
+                        } else {
+                            should_notify = false;
+                        }
+                    } else {
+                        // Let the 60fps animation loop reveal words smoothly instead of
+                        // forcing an immediate raw-chunk re-render.
+                        should_notify = false;
+                    }
+                    self.ensure_stream_animation_running(cx);
+                } else {
+                    if !is_active {
+                        self.stream_cursors.remove(&message_id);
+                    }
+                    should_notify = false;
                 }
             }
             SessionEvent::AssistantThoughtDelta {
@@ -460,7 +579,9 @@ impl OrchestratorShell {
                     msg.thoughts.push_str(&delta);
                 }
                 if self.active_session_id == Some(session_id) {
-                    self.scroll_chat_to_bottom_if_sticky();
+                    self.request_smooth_scroll_if_sticky(cx);
+                } else {
+                    should_notify = false;
                 }
             }
             SessionEvent::ToolCallUpserted {
@@ -474,7 +595,9 @@ impl OrchestratorShell {
                     msg.upsert_tool_call(tool_call);
                 }
                 if self.active_session_id == Some(session_id) {
-                    self.scroll_chat_to_bottom_if_sticky();
+                    self.request_smooth_scroll_if_sticky(cx);
+                } else {
+                    should_notify = false;
                 }
             }
             SessionEvent::TurnCompleted {
@@ -483,17 +606,30 @@ impl OrchestratorShell {
                 stop_reason,
             } => {
                 let mut preview = String::new();
+                let mut text_len = 0;
                 if let Some(list) = self.messages.get_mut(&session_id)
                     && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
                 {
                     msg.is_streaming = false;
                     msg.stop_reason = Some(stop_reason.clone());
+                    text_len = msg.text.len();
                     preview = msg.text.trim().to_string();
                 }
                 self.pending_permissions.remove(&session_id);
-                if self.active_session_id == Some(session_id) {
+                let is_active = self.active_session_id == Some(session_id);
+                if stop_reason == "cancelled" || !is_active {
+                    self.stream_cursors.remove(&message_id);
+                } else if let Some(cursor) = self.stream_cursors.get(&message_id) {
+                    if cursor.displayed_bytes >= text_len {
+                        self.stream_cursors.remove(&message_id);
+                    } else {
+                        // Let the boosted finish pace smoothly reveal any remaining tail.
+                        self.ensure_stream_animation_running(cx);
+                    }
+                }
+                if is_active {
                     self.notice = None;
-                    self.scroll_chat_to_bottom_if_sticky();
+                    self.request_smooth_scroll_if_sticky(cx);
                 }
                 if stop_reason != "cancelled" && self.should_notify_for_session(session_id, cx) {
                     let session_name = self.session_display_name(session_id);
@@ -521,11 +657,15 @@ impl OrchestratorShell {
                 self.selected_turn.insert(session_id, turn_num);
                 if self.active_session_id == Some(session_id) {
                     self.reload_active_diff();
+                } else {
+                    should_notify = false;
                 }
             }
             SessionEvent::DiffUpdated { session_id } => {
                 if self.active_session_id == Some(session_id) {
                     self.reload_active_diff();
+                } else {
+                    should_notify = false;
                 }
             }
             SessionEvent::PermissionRequested { request } => {
@@ -538,7 +678,7 @@ impl OrchestratorShell {
                     list.push(request);
                 }
                 if self.active_session_id == Some(sid) {
-                    self.scroll_chat_to_bottom_if_sticky();
+                    self.request_smooth_scroll_if_sticky(cx);
                 }
                 if inserted && self.should_notify_for_session(sid, cx) {
                     let session_name = self.session_display_name(sid);
@@ -599,6 +739,8 @@ impl OrchestratorShell {
                         view.feed_output(&data, cx);
                     });
                 }
+                // TerminalView notifies itself; no need to re-render the entire shell.
+                should_notify = false;
             }
             SessionEvent::TerminalExited {
                 session_id,
@@ -625,7 +767,7 @@ impl OrchestratorShell {
                 }
             }
         }
-        cx.notify();
+        should_notify
     }
 
     fn active_session(&self) -> Option<&AgentSessionSummary> {
@@ -683,16 +825,251 @@ impl OrchestratorShell {
         }
     }
 
-    fn scroll_chat_to_bottom_if_sticky(&mut self) {
-        if self.chat_auto_scroll {
-            self.chat_scroll_pending = true;
+    fn request_smooth_scroll_if_sticky(&mut self, cx: &mut Context<Self>) {
+        if self.chat_auto_scroll && !self.chat_user_scrolled && !self.chat_scroll_pending {
+            self.chat_smooth_scroll_active = true;
+            self.chat_scroll_settle_ticks = SMOOTH_SCROLL_SETTLE_TICKS;
+            self.ensure_stream_animation_running(cx);
         }
     }
 
     fn force_scroll_chat_to_bottom(&mut self) {
         self.chat_auto_scroll = true;
         self.chat_scroll_pending = true;
+        self.chat_smooth_scroll_active = false;
+        self.chat_scroll_settle_ticks = 0;
         self.chat_user_scrolled = false;
+    }
+
+    fn ensure_stream_animation_running(&mut self, cx: &mut Context<Self>) {
+        if self.stream_anim_running {
+            return;
+        }
+        self.stream_anim_running = true;
+        cx.spawn(async move |this, cx| {
+            let mut last_tick = Instant::now();
+            loop {
+                cx.background_executor().timer(STREAM_TICK_INTERVAL).await;
+                let now = Instant::now();
+                let dt = now
+                    .saturating_duration_since(last_tick)
+                    .as_secs_f32()
+                    .clamp(0.004, 0.050);
+                last_tick = now;
+
+                let keep_running = cx.update(|cx| {
+                    this.update(cx, |shell, cx| shell.tick_stream_and_scroll(dt, cx))
+                });
+                match keep_running {
+                    Ok(true) => continue,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tick_stream_and_scroll(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
+        let mut needs_notify = false;
+        let mut has_pending_stream = false;
+        let mut finished_ids = Vec::new();
+        let mut revealed_any = false;
+
+        if let Some(active_sid) = self.active_session_id {
+            for (&msg_id, cursor) in self.stream_cursors.iter_mut() {
+                if cursor.session_id != active_sid {
+                    finished_ids.push(msg_id);
+                    continue;
+                }
+                let Some(msg) = self
+                    .messages
+                    .get(&active_sid)
+                    .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                else {
+                    finished_ids.push(msg_id);
+                    continue;
+                };
+
+                let total_len = msg.text.len();
+                cursor.displayed_bytes = clamp_to_char_boundary(&msg.text, cursor.displayed_bytes);
+
+                if cursor.displayed_bytes < total_len {
+                    let remaining = count_remaining_steps(
+                        &msg.text,
+                        cursor.displayed_bytes,
+                        STREAM_PACE_MODE,
+                        120,
+                    );
+                    let rate =
+                        compute_steps_per_second(STREAM_PACE_MODE, remaining, msg.is_streaming);
+                    cursor.step_budget += rate * dt;
+                    let steps = cursor.step_budget.floor() as usize;
+                    if steps > 0 {
+                        cursor.step_budget -= steps as f32;
+                        let next_bytes = advance_stream_cursor(
+                            &msg.text,
+                            cursor.displayed_bytes,
+                            STREAM_PACE_MODE,
+                            steps,
+                        );
+                        if next_bytes > cursor.displayed_bytes {
+                            cursor.displayed_bytes = next_bytes;
+                            revealed_any = true;
+                            needs_notify = true;
+                        }
+                    }
+
+                    if cursor.displayed_bytes < total_len {
+                        has_pending_stream = true;
+                    } else {
+                        cursor.step_budget = 0.0;
+                        if !msg.is_streaming {
+                            finished_ids.push(msg_id);
+                        }
+                    }
+                } else if !msg.is_streaming {
+                    finished_ids.push(msg_id);
+                }
+            }
+        } else {
+            self.stream_cursors.clear();
+        }
+
+        for id in finished_ids {
+            self.stream_cursors.remove(&id);
+        }
+
+        if revealed_any
+            && self.chat_auto_scroll
+            && !self.chat_user_scrolled
+            && !self.chat_scroll_pending
+        {
+            self.chat_smooth_scroll_active = true;
+            self.chat_scroll_settle_ticks = SMOOTH_SCROLL_SETTLE_TICKS;
+        }
+
+        let (scroll_moved, has_pending_scroll) =
+            self.step_smooth_scroll(dt, has_pending_stream);
+        if scroll_moved {
+            needs_notify = true;
+        }
+
+        if needs_notify {
+            cx.notify();
+        }
+
+        let keep_running = has_pending_stream || has_pending_scroll;
+        if !keep_running {
+            self.stream_anim_running = false;
+        }
+        keep_running
+    }
+
+    fn step_smooth_scroll(&mut self, dt: f32, has_pending_stream: bool) -> (bool, bool) {
+        if !self.chat_auto_scroll
+            || !self.chat_smooth_scroll_active
+            || self.chat_scroll_pending
+            || self.chat_user_scrolled
+        {
+            return (false, false);
+        }
+
+        let current = self.chat_scroll_handle.offset();
+        let max_y = f32::from(self.chat_scroll_handle.max_offset().y).max(0.0);
+        let target_y = -max_y;
+        let current_y = f32::from(current.y);
+        let diff = target_y - current_y;
+
+        if diff < -0.75 {
+            let alpha = 1.0 - (-18.0 * dt).exp();
+            let step = (diff * alpha).min(-0.5);
+            let next_y = (current_y + step).max(target_y);
+            self.chat_scroll_handle
+                .set_offset(point(current.x, px(next_y)));
+            return (true, true);
+        }
+
+        if diff < 0.0 {
+            self.chat_scroll_handle
+                .set_offset(point(current.x, px(target_y)));
+            let keep = if has_pending_stream {
+                true
+            } else if self.chat_scroll_settle_ticks > 0 {
+                self.chat_scroll_settle_ticks -= 1;
+                true
+            } else {
+                self.chat_smooth_scroll_active = false;
+                false
+            };
+            return (true, keep);
+        }
+
+        if has_pending_stream {
+            (false, true)
+        } else if self.chat_scroll_settle_ticks > 0 {
+            self.chat_scroll_settle_ticks -= 1;
+            (false, true)
+        } else {
+            self.chat_smooth_scroll_active = false;
+            (false, false)
+        }
+    }
+
+    fn displayed_message_text<'a>(&self, msg: &'a ChatMessage) -> &'a str {
+        if let Some(cursor) = self.stream_cursors.get(&msg.id) {
+            let end = clamp_to_char_boundary(&msg.text, cursor.displayed_bytes);
+            &msg.text[..end]
+        } else {
+            &msg.text
+        }
+    }
+
+    fn sync_markdown_cache_for_active_session(&mut self) {
+        let Some(active_sid) = self.active_session_id else {
+            return;
+        };
+        let Some(list) = self.messages.get(&active_sid) else {
+            return;
+        };
+        for msg in list {
+            if msg.role != ChatMessageRole::Assistant {
+                continue;
+            }
+            let cursor_end = self.stream_cursors.get(&msg.id).map(|c| c.displayed_bytes);
+            let displayed = match cursor_end {
+                Some(end) => &msg.text[..clamp_to_char_boundary(&msg.text, end)],
+                None => msg.text.as_str(),
+            };
+            if displayed.is_empty() {
+                continue;
+            }
+            let is_final = !msg.is_streaming && cursor_end.is_none();
+            let cache_hit = self
+                .markdown_cache
+                .get(&msg.id)
+                .map(|entry| {
+                    if entry.is_final && is_final && entry.prepared.source_len() == displayed.len()
+                    {
+                        true
+                    } else {
+                        entry.prepared.matches(displayed)
+                    }
+                })
+                .unwrap_or(false);
+            if !cache_hit {
+                self.markdown_cache.insert(
+                    msg.id,
+                    CachedMarkdown {
+                        prepared: PreparedMarkdown::parse(displayed),
+                        is_final,
+                    },
+                );
+            } else if is_final
+                && let Some(entry) = self.markdown_cache.get_mut(&msg.id)
+            {
+                entry.is_final = true;
+            }
+        }
     }
 
     fn copy_code_block(&mut self, block_key: String, code: String, cx: &mut Context<Self>) {
@@ -732,6 +1109,23 @@ impl OrchestratorShell {
         self.open_config_menu = None;
         self.selected_diff_file = None;
         self.notice = None;
+        self.stream_cursors.clear();
+        // If this session is actively streaming, display already-received text immediately
+        // and smoothly stream any subsequent deltas from this point forward.
+        if let Some(list) = self.messages.get(&session_id) {
+            for msg in list {
+                if msg.is_streaming {
+                    self.stream_cursors.insert(
+                        msg.id,
+                        StreamCursorState {
+                            session_id,
+                            displayed_bytes: msg.text.len(),
+                            step_budget: 0.0,
+                        },
+                    );
+                }
+            }
+        }
         self.force_scroll_chat_to_bottom();
         self.reload_active_diff();
         if self.terminal_open {
@@ -747,6 +1141,9 @@ impl OrchestratorShell {
         self.open_config_menu = None;
         self.selected_diff_file = None;
         self.active_diff = DiffBundle::default();
+        self.stream_cursors.clear();
+        self.chat_smooth_scroll_active = false;
+        self.chat_scroll_settle_ticks = 0;
         cx.notify();
     }
 
@@ -1264,7 +1661,12 @@ impl OrchestratorShell {
             |this, _, event: &DeleteSessionEvent, cx| match event {
                 DeleteSessionEvent::Deleted(deleted_id) => {
                     this.sessions = this.host.sessions_snapshot();
-                    this.messages.remove(deleted_id);
+                    if let Some(removed_msgs) = this.messages.remove(deleted_id) {
+                        for msg in removed_msgs {
+                            this.stream_cursors.remove(&msg.id);
+                            this.markdown_cache.remove(&msg.id);
+                        }
+                    }
                     this.session_config_options.remove(deleted_id);
                     this.pending_permissions.remove(deleted_id);
                     this.turns.remove(deleted_id);
@@ -3244,11 +3646,11 @@ impl OrchestratorShell {
             .map(|s| s.permission_mode)
             .unwrap_or_default();
 
-        let messages = self
+        let messages: &[ChatMessage] = self
             .active_session_id
             .and_then(|id| self.messages.get(&id))
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         let pending_perms = self
             .active_session_id
@@ -3512,13 +3914,15 @@ impl OrchestratorShell {
                     .on_scroll(cx.listener(|this, _ev: &ScrollEvent, _window, cx| {
                         this.chat_user_scrolled = true;
                         this.chat_scroll_pending = false;
+                        this.chat_smooth_scroll_active = false;
+                        this.chat_scroll_settle_ticks = 0;
                         cx.notify();
                     }))
                     .p(px(16.0))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .children(messages.into_iter().map(|msg| {
+                    .children(messages.iter().map(|msg| {
                         self.render_chat_message(msg, view_for_msgs.clone())
                     }))
                     .into_any_element()
@@ -4235,7 +4639,7 @@ impl OrchestratorShell {
             )
     }
 
-    fn render_chat_message(&self, msg: ChatMessage, view: Entity<Self>) -> impl IntoElement {
+    fn render_chat_message(&self, msg: &ChatMessage, view: Entity<Self>) -> impl IntoElement {
         let theme = self.theme;
         let msg_id = msg.id;
 
@@ -4256,7 +4660,7 @@ impl OrchestratorShell {
                         .text_size(px(11.0))
                         .line_height(px(16.0))
                         .text_color(theme.text_muted)
-                        .child(msg.text),
+                        .child(msg.text.clone()),
                 )
                 .into_any_element();
         }
@@ -4279,7 +4683,7 @@ impl OrchestratorShell {
                     }))
                     .into_any_element()
             } else {
-                div().child(msg.text).into_any_element()
+                div().child(msg.text.clone()).into_any_element()
             };
 
             return div()
@@ -4319,17 +4723,23 @@ impl OrchestratorShell {
                         .text_size(px(12.5))
                         .line_height(px(19.0))
                         .text_color(theme.diff_del_text)
-                        .child(msg.text),
+                        .child(msg.text.clone()),
                 )
                 .into_any_element();
         }
 
         // Assistant messages render as left-aligned elevated bubbles.
+        let displayed_text = self.displayed_message_text(msg);
+        let is_revealing_stream = self
+            .stream_cursors
+            .get(&msg_id)
+            .map(|c| c.displayed_bytes < msg.text.len())
+            .unwrap_or(false);
         let thoughts_expanded = self.expanded_thoughts.contains(&msg_id);
         let has_thoughts = !msg.thoughts.trim().is_empty();
         let thoughts_len = msg.thoughts.len();
         let view_thoughts = view.clone();
-        let stop_note = (!msg.is_streaming)
+        let stop_note = (!msg.is_streaming && !is_revealing_stream)
             .then(|| msg.stop_reason.as_deref())
             .flatten()
             .filter(|r| *r != "end_turn")
@@ -4340,7 +4750,7 @@ impl OrchestratorShell {
 
         // Before any text, thoughts, or tool calls arrive, show a sleek animated `• • •` typing bubble.
         if msg.is_streaming
-            && msg.text.is_empty()
+            && displayed_text.is_empty()
             && msg.tool_calls.is_empty()
             && !has_thoughts
         {
@@ -4603,24 +5013,33 @@ impl OrchestratorShell {
                                 })),
                         )
                     })
-                    .child(if msg.text.is_empty() && msg.is_streaming {
+                    .child(if displayed_text.is_empty() && msg.is_streaming {
                         div().child(Self::render_typing_dots(msg_id, theme))
-                    } else if !msg.text.is_empty() {
+                    } else if !displayed_text.is_empty() {
                         let copied_key = self.copied_code_block.as_ref().map(|(k, _)| k.clone());
                         let view_copy = view.clone();
-                        div()
-                            .w_full()
-                            .child(render_markdown(
+                        let on_copy = move |key, code, _window: &mut Window, cx: &mut App| {
+                            view_copy.update(cx, |this, cx| {
+                                this.copy_code_block(key, code, cx);
+                            });
+                        };
+                        if let Some(cached) = self.markdown_cache.get(&msg_id) {
+                            div().w_full().child(render_prepared_markdown(
                                 msg_id.to_string(),
-                                &msg.text,
+                                &cached.prepared,
                                 copied_key,
                                 theme,
-                                move |key, code, _window, cx| {
-                                    view_copy.update(cx, |this, cx| {
-                                        this.copy_code_block(key, code, cx);
-                                    });
-                                },
+                                on_copy,
                             ))
+                        } else {
+                            div().w_full().child(render_markdown(
+                                msg_id.to_string(),
+                                displayed_text,
+                                copied_key,
+                                theme,
+                                on_copy,
+                            ))
+                        }
                     } else {
                         div()
                     })
@@ -5630,12 +6049,18 @@ impl Render for OrchestratorShell {
         let has_active_session = self.active_session_id.is_some();
 
         if has_active_session {
+            self.sync_markdown_cache_for_active_session();
+
             if self.chat_user_scrolled {
                 self.chat_user_scrolled = false;
                 let max_y = f32::from(self.chat_scroll_handle.max_offset().y).abs();
                 let scrolled = f32::from(self.chat_scroll_handle.offset().y).abs();
                 let distance_from_bottom = (max_y - scrolled).max(0.0);
                 self.chat_auto_scroll = max_y <= 1.0 || distance_from_bottom <= 48.0;
+                if !self.chat_auto_scroll {
+                    self.chat_smooth_scroll_active = false;
+                    self.chat_scroll_settle_ticks = 0;
+                }
             } else if self.chat_scroll_pending && self.chat_auto_scroll {
                 self.chat_scroll_pending = false;
                 self.chat_scroll_handle.scroll_to_bottom();
@@ -5777,5 +6202,158 @@ fn truncate_notification_text(input: &str, max_chars: usize) -> String {
         format!("{taken}…")
     } else {
         taken
+    }
+}
+
+fn clamp_to_char_boundary(text: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn advance_one_word(text: &str, start: usize) -> usize {
+    let start = clamp_to_char_boundary(text, start);
+    if start >= text.len() {
+        return text.len();
+    }
+
+    let rest = &text[start..];
+    let mut ws_end = 0;
+    for (rel, ch) in rest.char_indices() {
+        if ch.is_whitespace() {
+            ws_end = rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if ws_end >= rest.len() {
+        return text.len();
+    }
+
+    let word_slice = &rest[ws_end..];
+    let mut chars_in_word = 0usize;
+    for (rel, ch) in word_slice.char_indices() {
+        if ch.is_whitespace() {
+            return start + ws_end + rel;
+        }
+        chars_in_word += 1;
+        let ch_end = start + ws_end + rel + ch.len_utf8();
+        if chars_in_word >= MAX_WORD_STEP_CHARS {
+            return ch_end;
+        }
+        if chars_in_word >= WORD_DELIMITER_BREAK_MIN_CHARS
+            && matches!(
+                ch,
+                '/' | '.' | '_' | '-' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+        {
+            return ch_end;
+        }
+    }
+
+    text.len()
+}
+
+fn advance_one_char(text: &str, start: usize) -> usize {
+    let start = clamp_to_char_boundary(text, start);
+    if start >= text.len() {
+        return text.len();
+    }
+    let Some(ch) = text[start..].chars().next() else {
+        return text.len();
+    };
+    start + ch.len_utf8()
+}
+
+fn advance_stream_cursor(text: &str, start: usize, mode: StreamPaceMode, steps: usize) -> usize {
+    let mut pos = clamp_to_char_boundary(text, start);
+    for _ in 0..steps {
+        if pos >= text.len() {
+            break;
+        }
+        pos = match mode {
+            StreamPaceMode::Word => advance_one_word(text, pos),
+            StreamPaceMode::Char => advance_one_char(text, pos),
+        };
+    }
+    pos
+}
+
+fn count_remaining_steps(text: &str, start: usize, mode: StreamPaceMode, cap: usize) -> usize {
+    let mut pos = clamp_to_char_boundary(text, start);
+    let mut count = 0;
+    while pos < text.len() && count < cap {
+        let next = advance_stream_cursor(text, pos, mode, 1);
+        if next <= pos {
+            break;
+        }
+        pos = next;
+        count += 1;
+    }
+    count
+}
+
+fn compute_steps_per_second(
+    mode: StreamPaceMode,
+    remaining_steps: usize,
+    is_streaming: bool,
+) -> f32 {
+    let rem = remaining_steps as f32;
+    match (mode, is_streaming) {
+        (StreamPaceMode::Word, true) => (16.0 + rem * 3.2).clamp(16.0, 420.0),
+        (StreamPaceMode::Word, false) => (40.0 + rem * 8.0).clamp(40.0, 600.0),
+        (StreamPaceMode::Char, true) => (75.0 + rem * 3.5).clamp(75.0, 2400.0),
+        (StreamPaceMode::Char, false) => (200.0 + rem * 8.0).clamp(200.0, 3600.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_stream_cursor_reveals_whole_words_preserving_whitespace() {
+        let text = "Hello world!\n\nNext line";
+        let p1 = advance_stream_cursor(text, 0, StreamPaceMode::Word, 1);
+        assert_eq!(&text[..p1], "Hello");
+        let p2 = advance_stream_cursor(text, p1, StreamPaceMode::Word, 1);
+        assert_eq!(&text[..p2], "Hello world!");
+        let p3 = advance_stream_cursor(text, p2, StreamPaceMode::Word, 1);
+        assert_eq!(&text[..p3], "Hello world!\n\nNext");
+        let p4 = advance_stream_cursor(text, p3, StreamPaceMode::Word, 1);
+        assert_eq!(&text[..p4], text);
+        assert_eq!(advance_stream_cursor(text, p4, StreamPaceMode::Word, 3), text.len());
+    }
+
+    #[test]
+    fn word_stream_cursor_splits_long_unbroken_tokens_and_multibyte_utf8() {
+        let long_path = "https://example.com/very/long/path/segment/file.rs";
+        let p1 = advance_stream_cursor(long_path, 0, StreamPaceMode::Word, 1);
+        assert!(p1 < long_path.len());
+        assert!(long_path.is_char_boundary(p1));
+
+        let cjk = "这是一段没有空格的很长的中文测试文本用来验证平滑流式输出不会越界";
+        let mut pos = 0;
+        let mut steps = 0;
+        while pos < cjk.len() {
+            let next = advance_stream_cursor(cjk, pos, StreamPaceMode::Word, 1);
+            assert!(next > pos);
+            assert!(cjk.is_char_boundary(next));
+            pos = next;
+            steps += 1;
+        }
+        assert!(steps >= 2);
+    }
+
+    #[test]
+    fn adaptive_stream_rate_accelerates_with_backlog_and_on_finish() {
+        let low = compute_steps_per_second(StreamPaceMode::Word, 2, true);
+        let high = compute_steps_per_second(StreamPaceMode::Word, 40, true);
+        let finishing = compute_steps_per_second(StreamPaceMode::Word, 10, false);
+        let streaming = compute_steps_per_second(StreamPaceMode::Word, 10, true);
+        assert!(high > low);
+        assert!(finishing > streaming);
     }
 }
