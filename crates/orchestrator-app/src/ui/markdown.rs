@@ -1,8 +1,10 @@
 use crate::theme::Theme;
 use gpui::{
-    App, FontStyle, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText, Window, div,
-    prelude::*, px,
+    App, Div, FontStyle, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText, Window,
+    div, prelude::*, px,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 /// Block-level AST produced by [`parse_markdown`].
@@ -392,43 +394,159 @@ pub fn parse_inline(input: &str) -> ParsedInline {
     ParsedInline { text, runs }
 }
 
-fn styled_inline_text(raw: &str, theme: &Theme) -> StyledText {
-    let parsed = parse_inline(raw);
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = parsed
-        .runs
-        .into_iter()
-        .map(|(range, style)| {
-            let hl = match style {
-                InlineStyle::Bold => HighlightStyle {
-                    font_weight: Some(FontWeight::BOLD),
-                    color: Some(theme.text_primary),
-                    ..Default::default()
-                },
-                InlineStyle::Italic => HighlightStyle {
-                    font_style: Some(FontStyle::Italic),
-                    ..Default::default()
-                },
-                InlineStyle::BoldItalic => HighlightStyle {
-                    font_weight: Some(FontWeight::BOLD),
-                    font_style: Some(FontStyle::Italic),
-                    color: Some(theme.text_primary),
-                    ..Default::default()
-                },
-                InlineStyle::Code => HighlightStyle {
-                    color: Some(theme.diff_add_text),
-                    background_color: Some(theme.bg_elevated),
-                    ..Default::default()
-                },
-                InlineStyle::Link => HighlightStyle {
-                    color: Some(theme.accent),
-                    ..Default::default()
-                },
-            };
-            (range, hl)
-        })
-        .collect();
+#[derive(Debug, Clone)]
+struct PreparedInline {
+    text: SharedString,
+    runs: Vec<(Range<usize>, InlineStyle)>,
+}
 
-    StyledText::new(parsed.text).with_highlights(highlights)
+impl PreparedInline {
+    fn parse(raw: &str) -> Self {
+        let parsed = parse_inline(raw);
+        Self {
+            text: SharedString::from(parsed.text),
+            runs: parsed.runs,
+        }
+    }
+
+    fn to_styled_text(&self, theme: &Theme) -> StyledText {
+        let highlights: Vec<(Range<usize>, HighlightStyle)> = self
+            .runs
+            .iter()
+            .map(|(range, style)| {
+                let hl = match style {
+                    InlineStyle::Bold => HighlightStyle {
+                        font_weight: Some(FontWeight::BOLD),
+                        color: Some(theme.text_primary),
+                        ..Default::default()
+                    },
+                    InlineStyle::Italic => HighlightStyle {
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                    InlineStyle::BoldItalic => HighlightStyle {
+                        font_weight: Some(FontWeight::BOLD),
+                        font_style: Some(FontStyle::Italic),
+                        color: Some(theme.text_primary),
+                        ..Default::default()
+                    },
+                    InlineStyle::Code => HighlightStyle {
+                        color: Some(theme.diff_add_text),
+                        background_color: Some(theme.bg_elevated),
+                        ..Default::default()
+                    },
+                    InlineStyle::Link => HighlightStyle {
+                        color: Some(theme.accent),
+                        ..Default::default()
+                    },
+                };
+                (range.clone(), hl)
+            })
+            .collect();
+
+        StyledText::new(self.text.clone()).with_highlights(highlights)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PreparedBlock {
+    Heading {
+        level: u8,
+        inline: PreparedInline,
+    },
+    Paragraph(PreparedInline),
+    BulletList(Vec<PreparedInline>),
+    OrderedList(Vec<(SharedString, PreparedInline)>),
+    Blockquote(PreparedInline),
+    CodeBlock {
+        lang: SharedString,
+        raw_code: String,
+        lines: Vec<SharedString>,
+    },
+    ThematicBreak,
+}
+
+/// Pre-parsed block + inline Markdown AST that can be cached across renders so
+/// completed messages and unchanged frames never re-run the Markdown parser.
+#[derive(Debug, Clone)]
+pub struct PreparedMarkdown {
+    source_len: usize,
+    source_hash: u64,
+    blocks: Vec<PreparedBlock>,
+}
+
+impl PreparedMarkdown {
+    pub fn parse(input: &str) -> Self {
+        let blocks = parse_markdown(input)
+            .into_iter()
+            .map(|block| match block {
+                MarkdownBlock::Heading { level, text } => PreparedBlock::Heading {
+                    level,
+                    inline: PreparedInline::parse(&text),
+                },
+                MarkdownBlock::Paragraph(text) => {
+                    PreparedBlock::Paragraph(PreparedInline::parse(&text))
+                }
+                MarkdownBlock::BulletList(items) => PreparedBlock::BulletList(
+                    items.iter().map(|item| PreparedInline::parse(item)).collect(),
+                ),
+                MarkdownBlock::OrderedList(items) => PreparedBlock::OrderedList(
+                    items
+                        .into_iter()
+                        .map(|(marker, item)| {
+                            (SharedString::from(marker), PreparedInline::parse(&item))
+                        })
+                        .collect(),
+                ),
+                MarkdownBlock::Blockquote(lines) => {
+                    let combined = lines.join("\n");
+                    PreparedBlock::Blockquote(PreparedInline::parse(&combined))
+                }
+                MarkdownBlock::CodeBlock { lang, code } => {
+                    let lang = SharedString::from(lang.unwrap_or_else(|| "code".to_string()));
+                    let lines: Vec<SharedString> = if code.is_empty() {
+                        vec![SharedString::from(" ")]
+                    } else {
+                        code.split('\n')
+                            .map(|line| {
+                                if line.is_empty() {
+                                    SharedString::from(" ")
+                                } else {
+                                    SharedString::from(line.to_string())
+                                }
+                            })
+                            .collect()
+                    };
+                    PreparedBlock::CodeBlock {
+                        lang,
+                        raw_code: code,
+                        lines,
+                    }
+                }
+                MarkdownBlock::ThematicBreak => PreparedBlock::ThematicBreak,
+            })
+            .collect();
+
+        Self {
+            source_len: input.len(),
+            source_hash: hash_markdown_source(input),
+            blocks,
+        }
+    }
+
+    pub fn matches(&self, input: &str) -> bool {
+        self.source_len == input.len() && self.source_hash == hash_markdown_source(input)
+    }
+
+    pub fn source_len(&self) -> usize {
+        self.source_len
+    }
+}
+
+fn hash_markdown_source(input: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    input.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn mono_font_family() -> &'static str {
@@ -447,17 +565,27 @@ pub fn render_markdown(
     copied_block_key: Option<String>,
     theme: Theme,
     on_copy: impl Fn(String, String, &mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement {
-    let blocks = parse_markdown(text);
+) -> Div {
+    let prepared = PreparedMarkdown::parse(text);
+    render_prepared_markdown(id_prefix, &prepared, copied_block_key, theme, on_copy)
+}
 
+/// Renders a pre-parsed [`PreparedMarkdown`] without re-running block or inline parsing.
+pub fn render_prepared_markdown(
+    id_prefix: String,
+    prepared: &PreparedMarkdown,
+    copied_block_key: Option<String>,
+    theme: Theme,
+    on_copy: impl Fn(String, String, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(8.0))
         .w_full()
-        .children(blocks.into_iter().enumerate().map(move |(idx, block)| {
+        .children(prepared.blocks.iter().enumerate().map(move |(idx, block)| {
             match block {
-                MarkdownBlock::Heading { level, text } => {
+                PreparedBlock::Heading { level, inline } => {
                     let font_size = match level {
                         1 => px(17.0),
                         2 => px(15.0),
@@ -471,21 +599,21 @@ pub fn render_markdown(
                         .line_height(px(f32::from(font_size) + 6.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.text_primary)
-                        .child(styled_inline_text(&text, &theme))
+                        .child(inline.to_styled_text(&theme))
                         .into_any_element()
                 }
-                MarkdownBlock::Paragraph(text) => div()
+                PreparedBlock::Paragraph(inline) => div()
                     .text_size(px(13.0))
                     .line_height(px(21.0))
                     .text_color(theme.text_primary)
-                    .child(styled_inline_text(&text, &theme))
+                    .child(inline.to_styled_text(&theme))
                     .into_any_element(),
-                MarkdownBlock::BulletList(items) => div()
+                PreparedBlock::BulletList(items) => div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .pl(px(4.0))
-                    .children(items.into_iter().map(|item| {
+                    .children(items.iter().map(|item| {
                         div()
                             .flex()
                             .items_start()
@@ -503,16 +631,16 @@ pub fn render_markdown(
                                     .flex_1()
                                     .min_w_0()
                                     .text_color(theme.text_primary)
-                                    .child(styled_inline_text(&item, &theme)),
+                                    .child(item.to_styled_text(&theme)),
                             )
                     }))
                     .into_any_element(),
-                MarkdownBlock::OrderedList(items) => div()
+                PreparedBlock::OrderedList(items) => div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .pl(px(2.0))
-                    .children(items.into_iter().map(|(marker, item)| {
+                    .children(items.iter().map(|(marker, item)| {
                         div()
                             .flex()
                             .items_start()
@@ -524,47 +652,42 @@ pub fn render_markdown(
                                     .flex_none()
                                     .min_w(px(18.0))
                                     .text_color(theme.text_muted)
-                                    .child(marker),
+                                    .child(marker.clone()),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_color(theme.text_primary)
-                                    .child(styled_inline_text(&item, &theme)),
+                                    .child(item.to_styled_text(&theme)),
                             )
                     }))
                     .into_any_element(),
-                MarkdownBlock::Blockquote(lines) => {
-                    let combined = lines.join("\n");
-                    div()
-                        .flex()
-                        .flex_col()
-                        .pl(px(12.0))
-                        .pr(px(10.0))
-                        .py(px(6.0))
-                        .rounded_r_sm()
-                        .bg(theme.bg_app)
-                        .border_l_2()
-                        .border_color(theme.accent)
-                        .text_size(px(12.5))
-                        .line_height(px(19.0))
-                        .text_color(theme.text_secondary)
-                        .child(styled_inline_text(&combined, &theme))
-                        .into_any_element()
-                }
-                MarkdownBlock::CodeBlock { lang, code } => {
+                PreparedBlock::Blockquote(inline) => div()
+                    .flex()
+                    .flex_col()
+                    .pl(px(12.0))
+                    .pr(px(10.0))
+                    .py(px(6.0))
+                    .rounded_r_sm()
+                    .bg(theme.bg_app)
+                    .border_l_2()
+                    .border_color(theme.accent)
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
+                    .text_color(theme.text_secondary)
+                    .child(inline.to_styled_text(&theme))
+                    .into_any_element(),
+                PreparedBlock::CodeBlock {
+                    lang,
+                    raw_code,
+                    lines,
+                } => {
                     let block_key = format!("{id_prefix}:code:{idx}");
                     let is_copied = copied_block_key.as_deref() == Some(block_key.as_str());
-                    let lang_label = lang.unwrap_or_else(|| "code".to_string());
                     let on_copy_cb = on_copy.clone();
-                    let code_for_copy = code.clone();
+                    let code_for_copy = raw_code.clone();
                     let key_for_copy = block_key.clone();
-                    let code_lines: Vec<String> = if code.is_empty() {
-                        vec![String::new()]
-                    } else {
-                        code.split('\n').map(ToString::to_string).collect()
-                    };
 
                     div()
                         .flex()
@@ -591,7 +714,7 @@ pub fn render_markdown(
                                         .font_family(mono_font_family())
                                         .text_size(px(11.0))
                                         .text_color(theme.text_muted)
-                                        .child(lang_label),
+                                        .child(lang.clone()),
                                 )
                                 .child(
                                     div()
@@ -648,19 +771,15 @@ pub fn render_markdown(
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .text_color(theme.text_primary)
-                                .children(code_lines.into_iter().map(|line| {
-                                    div()
-                                        .min_h(px(18.0))
-                                        .child(if line.is_empty() {
-                                            " ".to_string()
-                                        } else {
-                                            line
-                                        })
-                                })),
+                                .children(
+                                    lines
+                                        .iter()
+                                        .map(|line| div().min_h(px(18.0)).child(line.clone())),
+                                ),
                         )
                         .into_any_element()
                 }
-                MarkdownBlock::ThematicBreak => div()
+                PreparedBlock::ThematicBreak => div()
                     .w_full()
                     .h(px(1.0))
                     .my(px(4.0))
@@ -776,5 +895,15 @@ line two.
                 ("docs", InlineStyle::Link),
             ]
         );
+    }
+
+    #[test]
+    fn prepared_markdown_tracks_source_identity_for_caching() {
+        let md = "# Title\n\nHello **world**!";
+        let prepared = PreparedMarkdown::parse(md);
+        assert_eq!(prepared.source_len(), md.len());
+        assert!(prepared.matches(md));
+        assert!(!prepared.matches("# Title\n\nHello **world**?"));
+        assert!(!prepared.matches("# Title\n\nHello **world**! More"));
     }
 }
