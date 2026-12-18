@@ -348,10 +348,10 @@ impl OrchestratorShell {
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
-            diff_open: true,
+            diff_open: false,
             diff_width: DIFF_DEFAULT_WIDTH,
             diff_tab: DiffTab::Branch,
-            terminal_open: true,
+            terminal_open: false,
             terminal_height: TERMINAL_DEFAULT_HEIGHT,
             session_terminals: HashMap::new(),
             active_terminal_for_session: HashMap::new(),
@@ -367,7 +367,9 @@ impl OrchestratorShell {
         if needs_onboarding {
             shell.launch_onboarding_wizard(false, cx);
         } else if let Some(sid) = active_session_id {
-            shell.ensure_terminal_for_session(sid, cx);
+            if shell.terminal_open {
+                shell.ensure_terminal_for_session(sid, cx);
+            }
             let _ = shell.host.connect_session_sync(sid);
         }
 
@@ -435,7 +437,9 @@ impl OrchestratorShell {
                 this.sessions = this.host.sessions_snapshot();
                 this.onboarding_wizard = None;
                 if let Some(sid) = this.active_session_id {
-                    this.ensure_terminal_for_session(sid, cx);
+                    if this.terminal_open {
+                        this.ensure_terminal_for_session(sid, cx);
+                    }
                     let _ = this.host.connect_session_sync(sid);
                 }
                 this.set_info_notice("Setup complete — configuration saved.", cx);
