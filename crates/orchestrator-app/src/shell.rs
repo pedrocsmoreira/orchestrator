@@ -2,8 +2,9 @@ use crate::command_palette::{
     CommandPalette, CommandPaletteEvent, PaletteAction, PaletteCommand,
 };
 use crate::icons::{
-    ICON_CHEVRON_DOWN, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL, ICON_MENU, ICON_SEND,
-    ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL, ICON_UPDATE,
+    ICON_CHEVRON_DOWN, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL, ICON_MENU, ICON_MODE_AUTO,
+    ICON_MODE_EDIT, ICON_MODE_PLAN, ICON_SEND, ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL,
+    ICON_UPDATE,
 };
 use crate::launchers;
 use crate::modals::{
@@ -4931,10 +4932,10 @@ impl OrchestratorShell {
         let is_open = self.permission_menu_open;
         let view_toggle = cx.entity();
 
-        let (dot_color, border_color) = match active_mode {
-            PermissionMode::Plan => (theme.text_secondary, theme.border_default),
-            PermissionMode::Edit => (theme.accent, theme.border_default),
-            PermissionMode::Auto => (theme.status_running, theme.border_default),
+        let mode_icon = |mode: PermissionMode| match mode {
+            PermissionMode::Plan => ICON_MODE_PLAN,
+            PermissionMode::Edit => ICON_MODE_EDIT,
+            PermissionMode::Auto => ICON_MODE_AUTO,
         };
 
         div()
@@ -4948,7 +4949,7 @@ impl OrchestratorShell {
                     .justify_between()
                     .gap(px(6.0))
                     .h(px(32.0))
-                    .min_w(px(82.0))
+                    .min_w(px(88.0))
                     .px(px(10.0))
                     .rounded_md()
                     .bg(theme.bg_elevated)
@@ -4956,7 +4957,7 @@ impl OrchestratorShell {
                     .border_color(if is_open {
                         theme.border_focus
                     } else {
-                        border_color
+                        theme.border_default
                     })
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.bg_hover))
@@ -4975,7 +4976,13 @@ impl OrchestratorShell {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                            .child(
+                                svg()
+                                    .path(mode_icon(active_mode))
+                                    .size(px(13.0))
+                                    .flex_none()
+                                    .text_color(theme.text_secondary),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -4986,7 +4993,8 @@ impl OrchestratorShell {
                     .child(
                         svg()
                             .path(ICON_CHEVRON_DOWN)
-                            .size(px(13.0))
+                            .size(px(12.0))
+                            .flex_none()
                             .text_color(theme.text_muted),
                     ),
             )
@@ -4997,7 +5005,7 @@ impl OrchestratorShell {
                         .absolute()
                         .bottom(px(38.0))
                         .left_0()
-                        .w(px(116.0))
+                        .w(px(124.0))
                         .p(px(4.0))
                         .rounded_md()
                         .bg(theme.bg_elevated)
@@ -5011,11 +5019,6 @@ impl OrchestratorShell {
                         .children(PermissionMode::ALL.into_iter().map(|mode| {
                             let is_selected = mode == active_mode;
                             let view_opt = cx.entity();
-                            let opt_dot = match mode {
-                                PermissionMode::Plan => theme.text_secondary,
-                                PermissionMode::Edit => theme.accent,
-                                PermissionMode::Auto => theme.status_running,
-                            };
 
                             div()
                                 .id(SharedString::from(format!(
@@ -5048,7 +5051,17 @@ impl OrchestratorShell {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(div().size(px(6.0)).rounded_full().bg(opt_dot))
+                                        .child(
+                                            svg()
+                                                .path(mode_icon(mode))
+                                                .size(px(13.0))
+                                                .flex_none()
+                                                .text_color(if is_selected {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_secondary
+                                                }),
+                                        )
                                         .child(
                                             div()
                                                 .text_size(px(12.0))
