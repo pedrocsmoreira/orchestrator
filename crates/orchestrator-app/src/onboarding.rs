@@ -318,6 +318,25 @@ impl OnboardingWizard {
         }
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.harness_name_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.harness_cmd_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.harness_args_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.ide_custom_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.terminal_custom_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.worktree_dir_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.repo_path_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        cx.notify();
+    }
+
     fn clear_test_state(&mut self) {
         self.test_nonce = self.test_nonce.wrapping_add(1);
         self.test_state = ConnectionTestState::Idle;

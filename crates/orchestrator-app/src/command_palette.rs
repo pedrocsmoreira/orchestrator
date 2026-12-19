@@ -2,9 +2,9 @@ use crate::theme::Theme;
 use crate::ui::{TextInput, TextInputEvent, tag};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding,
-    MouseButton, SharedString, Window, actions, div, prelude::*, px, rgba,
+    MouseButton, SharedString, Window, actions, div, prelude::*, px,
 };
-use orchestrator_protocol::{AgentSessionId, PermissionMode};
+use orchestrator_protocol::{AgentSessionId, PermissionMode, ThemeMode};
 
 actions!(
     orchestrator_command_palette,
@@ -33,6 +33,7 @@ pub enum PaletteAction {
     ToggleDiffPanel,
     ToggleTerminal,
     SetPermissionMode(PermissionMode),
+    SetThemeMode(ThemeMode),
     SetConfigOption {
         config_id: String,
         option_name: String,
@@ -108,6 +109,12 @@ impl CommandPalette {
 
     pub fn initial_focus_handle(&self, cx: &App) -> FocusHandle {
         self.query_input.focus_handle(cx)
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.query_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        cx.notify();
     }
 
     fn refilter(&mut self, query: &str) {
@@ -197,7 +204,7 @@ impl Render for CommandPalette {
             .items_start()
             .justify_center()
             .pt(px(88.0))
-            .bg(rgba(0x00000088))
+            .bg(theme.scrim)
             .key_context("OrchestratorCommandPalette")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::move_up))

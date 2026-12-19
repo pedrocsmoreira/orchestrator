@@ -199,6 +199,36 @@ fn default_true() -> bool {
     true
 }
 
+/// Application color theme preference (Zed One Dark / One Light).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ThemeMode::System => "Match your OS appearance automatically",
+            ThemeMode::Dark => "Tokyo Night dark palette",
+            ThemeMode::Light => "Tokyo Night light palette",
+        }
+    }
+}
+
 /// Root persisted Orchestrator configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -206,6 +236,8 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
     pub default_harness_id: String,
     #[serde(default)]
     pub harnesses: Vec<HarnessConfig>,
@@ -225,6 +257,7 @@ impl Default for AppConfig {
         Self {
             onboarding_completed: false,
             notifications_enabled: true,
+            theme: ThemeMode::System,
             default_harness_id: agy.id.clone(),
             harnesses: vec![agy],
             worktrees: WorktreeConfig::default(),

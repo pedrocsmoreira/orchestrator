@@ -101,6 +101,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN model_name TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort_id TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN updated_at INTEGER", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -179,7 +180,8 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, project_id, name, branch, base_branch, worktree_path,
-                            harness_id, harness_name, model_id, model_name, effort_id, effort_name, permission_mode
+                            harness_id, harness_name, model_id, model_name, effort_id, effort_name,
+                            permission_mode, COALESCE(updated_at, created_at)
                      FROM sessions ORDER BY created_at ASC",
                 )
                 .map_err(db_err)?;
@@ -199,6 +201,7 @@ impl Database {
                         row.get::<_, Option<String>>(10)?,
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, i64>(13)?,
                     ))
                 })
                 .map_err(db_err)?;
@@ -218,6 +221,7 @@ impl Database {
                     effort_id,
                     effort_name,
                     perm_str,
+                    updated_at,
                 ) = item.map_err(db_err)?;
                 if let (Ok(sid), Ok(pid)) = (Uuid::parse_str(&id_str), Uuid::parse_str(&proj_str)) {
                     sessions.push(AgentSessionSummary {
@@ -238,6 +242,7 @@ impl Database {
                         is_dirty: false,
                         changed_files: 0,
                         worktree_missing: false,
+                        updated_at: updated_at.max(0) as u64,
                     });
                 }
             }
@@ -371,10 +376,16 @@ impl Database {
             .conn
             .lock()
             .map_err(|_| ProtocolError::Internal("SQLite lock poisoned".to_string()))?;
+        let now = now_millis();
+        let updated = if session.updated_at > 0 {
+            session.updated_at as i64
+        } else {
+            now
+        };
         conn.execute(
             "INSERT OR REPLACE INTO sessions
-             (id, project_id, name, branch, base_branch, worktree_path, harness_id, harness_name, model_id, model_name, effort_id, effort_name, permission_mode, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             (id, project_id, name, branch, base_branch, worktree_path, harness_id, harness_name, model_id, model_name, effort_id, effort_name, permission_mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 session.id.to_string(),
                 session.project_id.to_string(),
@@ -389,7 +400,8 @@ impl Database {
                 session.effort_id,
                 session.effort_name,
                 format_permission_mode(session.permission_mode),
-                now_millis(),
+                now,
+                updated,
             ],
         )
         .map_err(db_err)?;
@@ -532,6 +544,10 @@ impl Database {
             ],
         )
         .map_err(db_err)?;
+        let _ = conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now_millis(), sid_str],
+        );
         Ok(())
     }
 

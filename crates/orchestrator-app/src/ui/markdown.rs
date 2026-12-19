@@ -1,4 +1,4 @@
-use crate::theme::Theme;
+use crate::theme::{Theme, mono_font_family};
 use gpui::{
     App, Div, FontStyle, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText, Window,
     div, prelude::*, px,
@@ -547,14 +547,6 @@ fn hash_markdown_source(input: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     input.hash(&mut hasher);
     hasher.finish()
-}
-
-fn mono_font_family() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "monospace"
-    }
 }
 
 /// Renders Markdown content using raw GPUI elements with headings, lists, blockquotes,

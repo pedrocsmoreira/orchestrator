@@ -4,12 +4,12 @@ use crate::ui::{
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    MouseButton, SharedString, Window, div, prelude::*, px, rgba,
+    MouseButton, SharedString, Window, div, prelude::*, px,
 };
 use orchestrator_host::{InstallTarget, LocalHost};
 use orchestrator_protocol::{
     AppConfig, CURRENT_PLATFORM, DetectedEnvironment, HarnessConfig, HarnessTestResult, IdePreset,
-    PermissionMode, TerminalPreset, UpdateInfo, UpdateStatus, display_version,
+    PermissionMode, TerminalPreset, ThemeMode, UpdateInfo, UpdateStatus, display_version,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     Saved(AppConfig),
+    ThemePreview(ThemeMode),
     RerunOnboarding,
     RestartToUpdate,
     Closed,
@@ -47,7 +48,7 @@ impl SettingsTab {
             SettingsTab::Harnesses => "ACP Harnesses",
             SettingsTab::Worktrees => "Worktrees",
             SettingsTab::ExternalTools => "External Tools",
-            SettingsTab::Defaults => "Defaults",
+            SettingsTab::Defaults => "Appearance & Defaults",
             SettingsTab::Updates => "Updates",
         }
     }
@@ -350,6 +351,25 @@ impl SettingsView {
             copied_notes_block: None,
             copied_notes_nonce: 0,
         }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        for input in [
+            &self.harness_name_input,
+            &self.harness_id_input,
+            &self.harness_cmd_input,
+            &self.harness_args_input,
+            &self.harness_env_input,
+            &self.worktree_dir_input,
+            &self.branch_prefix_input,
+            &self.ide_custom_input,
+            &self.terminal_custom_input,
+            &self.shell_override_input,
+        ] {
+            input.update(cx, |inp, cx| inp.set_theme(theme, cx));
+        }
+        cx.notify();
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
@@ -1177,6 +1197,7 @@ impl SettingsView {
 
     fn render_defaults_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let active_theme_mode = self.draft.theme;
         let active_mode = self.draft.defaults.permission_mode;
         let notifications_enabled = self.draft.notifications_enabled;
         let config_path = self.host.config_path().display().to_string();
@@ -1196,13 +1217,95 @@ impl SettingsView {
                         div()
                             .text_size(px(15.0))
                             .text_color(theme.text_primary)
-                            .child("Defaults & Storage"),
+                            .child("Appearance & Defaults"),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(theme.text_muted)
-                            .child("Default behavior applied when spinning up new agent sessions."),
+                            .child("Choose your theme mode and default behavior for new threads."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Theme"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .children(ThemeMode::ALL.into_iter().map(|mode| {
+                                let is_selected = mode == active_theme_mode;
+                                let view = cx.entity();
+
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "settings-theme-{}",
+                                        mode.label()
+                                    )))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if is_selected {
+                                        theme.bg_active
+                                    } else {
+                                        theme.bg_panel
+                                    })
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .hover(move |s| {
+                                        if is_selected { s } else { s.bg(theme.bg_hover) }
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.draft.theme = mode;
+                                            this.mark_dirty(cx);
+                                            cx.emit(SettingsEvent::ThemePreview(mode));
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(mode.label()),
+                                            )
+                                            .when(is_selected, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.accent)
+                                                        .child("✓"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(mode.description()),
+                                    )
+                            })),
                     ),
             )
             .child(
@@ -2092,7 +2195,7 @@ impl Render for SettingsView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme.scrim)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 view_close_backdrop.update(cx, |_, cx| {

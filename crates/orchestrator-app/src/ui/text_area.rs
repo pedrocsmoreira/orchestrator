@@ -129,6 +129,11 @@ impl TextArea {
         }
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     pub fn take_trimmed(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<String> {
         let trimmed = self.content.trim().to_string();
         if trimmed.is_empty() {

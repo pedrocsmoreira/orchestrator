@@ -1094,6 +1094,7 @@ impl LocalHost {
             is_dirty: false,
             changed_files: 0,
             worktree_missing: false,
+            updated_at: now_epoch_millis(),
         };
 
         let welcome = Self::welcome_message_for(&session);
@@ -1731,9 +1732,17 @@ impl LocalHost {
             && let Some(session) = guard.iter_mut().find(|s| s.id == session_id)
         {
             session.status = status;
+            session.updated_at = now_epoch_millis();
         }
         let _ = events_tx.send(SessionEvent::StatusChanged { session_id, status });
     }
+}
+
+fn now_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Default for LocalHost {

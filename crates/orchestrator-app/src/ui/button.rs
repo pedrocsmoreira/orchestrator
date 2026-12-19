@@ -29,7 +29,7 @@ pub fn button(
             theme.accent,
             theme.accent_hover,
             theme.accent,
-            theme.text_primary,
+            theme.text_on_accent,
         ),
         ButtonVariant::Secondary => (
             theme.bg_elevated,
@@ -51,7 +51,7 @@ pub fn button(
         ),
         ButtonVariant::Danger => (
             theme.diff_del_bg,
-            theme.status_error,
+            theme.status_error.opacity(0.24),
             theme.status_error,
             theme.diff_del_text,
         ),
