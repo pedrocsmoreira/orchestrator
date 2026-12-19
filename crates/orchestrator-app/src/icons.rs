@@ -15,6 +15,12 @@ pub const ICON_STOP: &str = "icons/stop.svg";
 pub const ICON_MODE_PLAN: &str = "icons/mode-plan.svg";
 pub const ICON_MODE_EDIT: &str = "icons/mode-edit.svg";
 pub const ICON_MODE_AUTO: &str = "icons/mode-auto.svg";
+pub const ICON_CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
+pub const ICON_FOLDER: &str = "icons/folder.svg";
+pub const ICON_FOLDER_PLUS: &str = "icons/folder-plus.svg";
+pub const ICON_SQUARE_PEN: &str = "icons/square-pen.svg";
+pub const ICON_TRASH: &str = "icons/trash.svg";
+pub const ICON_REFRESH: &str = "icons/refresh.svg";
 
 const MENU_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>"##;
 
@@ -42,6 +48,18 @@ const MODE_EDIT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width=
 
 const MODE_AUTO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"##;
 
+const CHEVRON_RIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##;
+
+const FOLDER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"##;
+
+const FOLDER_PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"##;
+
+const SQUARE_PEN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/></svg>"##;
+
+const TRASH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>"##;
+
+const REFRESH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"##;
+
 /// Zero-IO embedded SVG icon provider for GPUI's `AssetSource`.
 pub struct Icons;
 
@@ -61,6 +79,12 @@ impl AssetSource for Icons {
             ICON_MODE_PLAN => Some(MODE_PLAN_SVG),
             ICON_MODE_EDIT => Some(MODE_EDIT_SVG),
             ICON_MODE_AUTO => Some(MODE_AUTO_SVG),
+            ICON_CHEVRON_RIGHT => Some(CHEVRON_RIGHT_SVG),
+            ICON_FOLDER => Some(FOLDER_SVG),
+            ICON_FOLDER_PLUS => Some(FOLDER_PLUS_SVG),
+            ICON_SQUARE_PEN => Some(SQUARE_PEN_SVG),
+            ICON_TRASH => Some(TRASH_SVG),
+            ICON_REFRESH => Some(REFRESH_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -81,6 +105,12 @@ impl AssetSource for Icons {
             ICON_MODE_PLAN.into(),
             ICON_MODE_EDIT.into(),
             ICON_MODE_AUTO.into(),
+            ICON_CHEVRON_RIGHT.into(),
+            ICON_FOLDER.into(),
+            ICON_FOLDER_PLUS.into(),
+            ICON_SQUARE_PEN.into(),
+            ICON_TRASH.into(),
+            ICON_REFRESH.into(),
         ])
     }
 }

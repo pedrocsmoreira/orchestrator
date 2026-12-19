@@ -2,9 +2,10 @@ use crate::command_palette::{
     CommandPalette, CommandPaletteEvent, PaletteAction, PaletteCommand,
 };
 use crate::icons::{
-    ICON_CHEVRON_DOWN, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL, ICON_MENU, ICON_MODE_AUTO,
-    ICON_MODE_EDIT, ICON_MODE_PLAN, ICON_SEND, ICON_SETTINGS, ICON_STOP, ICON_TERMINAL_PANEL,
-    ICON_UPDATE,
+    ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CODE, ICON_DIFF, ICON_EXTERNAL_TERMINAL,
+    ICON_FOLDER, ICON_FOLDER_PLUS, ICON_MENU, ICON_MODE_AUTO, ICON_MODE_EDIT, ICON_MODE_PLAN,
+    ICON_REFRESH, ICON_SEND, ICON_SETTINGS, ICON_SQUARE_PEN, ICON_STOP, ICON_TERMINAL_PANEL,
+    ICON_TRASH, ICON_UPDATE,
 };
 use crate::launchers;
 use crate::modals::{
@@ -31,7 +32,7 @@ use gpui::{
     ScrollEvent, ScrollHandle, SharedString, Window, actions, div, point, prelude::*, px, rgb,
     rgba, svg,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
@@ -184,6 +185,9 @@ pub struct OrchestratorShell {
 
     sidebar_open: bool,
     sidebar_width: Pixels,
+    collapsed_projects: HashSet<ProjectId>,
+    hovered_project: Option<ProjectId>,
+    hovered_session: Option<AgentSessionId>,
 
     diff_open: bool,
     diff_width: Pixels,
@@ -349,6 +353,9 @@ impl OrchestratorShell {
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            collapsed_projects: HashSet::new(),
+            hovered_project: None,
+            hovered_session: None,
             diff_open: false,
             diff_width: DIFF_DEFAULT_WIDTH,
             diff_tab: DiffTab::Branch,
@@ -471,6 +478,7 @@ impl OrchestratorShell {
             SessionEvent::StatusChanged { session_id, status } => {
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                     session.status = status;
+                    session.updated_at = now_epoch_millis();
                 }
             }
             SessionEvent::SessionUpdated {
@@ -509,6 +517,11 @@ impl OrchestratorShell {
                 session_id,
                 message,
             } => {
+                if message.role != ChatMessageRole::System
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+                {
+                    session.updated_at = now_epoch_millis();
+                }
                 let is_active = self.active_session_id == Some(session_id);
                 let msg_id = message.id;
                 let is_streaming = message.is_streaming;
@@ -3653,8 +3666,11 @@ impl OrchestratorShell {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let active_id = self.active_session_id;
-        let view_add_repo = cx.entity();
+        let now_ms = now_epoch_millis();
+        let view_add_project = cx.entity();
+        let view_empty_add_project = cx.entity();
         let view_refresh = cx.entity();
+        let view_settings = cx.entity();
 
         div()
             .flex()
@@ -3670,27 +3686,78 @@ impl OrchestratorShell {
                     .items_center()
                     .justify_between()
                     .px(px(12.0))
-                    .py(px(10.0))
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
+                    .pt(px(10.0))
+                    .pb(px(6.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(11.5))
                             .text_color(theme.text_muted)
-                            .child("REPOSITORIES"),
+                            .child("Projects"),
                     )
-                    .child(button(
-                        "add-repo-btn",
-                        "+ Repo",
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        &theme,
-                        move |window, cx| {
-                            view_add_repo.update(cx, |this, cx| {
-                                this.open_add_project_modal(window, cx);
-                            });
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("add-project-btn")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(move |_| HeaderTooltipView {
+                                            text: SharedString::from("Add project"),
+                                            theme,
+                                        })
+                                        .into()
+                                    })
+                                    .child(
+                                        svg()
+                                            .path(ICON_FOLDER_PLUS)
+                                            .size(px(14.0))
+                                            .text_color(theme.text_secondary),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        view_add_project.update(cx, |this, cx| {
+                                            this.open_add_project_modal(window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("refresh-worktrees-btn")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(move |_| HeaderTooltipView {
+                                            text: SharedString::from("Refresh projects"),
+                                            theme,
+                                        })
+                                        .into()
+                                    })
+                                    .child(
+                                        svg()
+                                            .path(ICON_REFRESH)
+                                            .size(px(13.0))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        view_refresh.update(cx, |this, cx| {
+                                            this.refresh_worktrees(cx);
+                                        });
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -3698,10 +3765,11 @@ impl OrchestratorShell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(6.0))
                     .when(self.projects.is_empty(), |el| {
                         el.child(
                             div()
@@ -3712,23 +3780,37 @@ impl OrchestratorShell {
                                 .border_color(theme.border_subtle)
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.text_primary)
-                                        .child("No repositories yet"),
+                                        .child("No projects yet"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.0))
                                         .text_color(theme.text_muted)
-                                        .child("Click + Repo above to register a local Git repository and create isolated agent worktrees."),
-                                ),
+                                        .child("Add a local Git repository to organize projects and spin up isolated threads."),
+                                )
+                                .child(button(
+                                    "empty-add-project-btn",
+                                    "Add project",
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Sm,
+                                    &theme,
+                                    move |window, cx| {
+                                        view_empty_add_project.update(cx, |this, cx| {
+                                            this.open_add_project_modal(window, cx);
+                                        });
+                                    },
+                                )),
                         )
                     })
                     .children(self.projects.iter().map(|project| {
                         let project_id = project.id;
+                        let is_collapsed = self.collapsed_projects.contains(&project_id);
+                        let is_project_hovered = self.hovered_project == Some(project_id);
                         let project_sessions: Vec<_> = self
                             .sessions
                             .iter()
@@ -3736,340 +3818,545 @@ impl OrchestratorShell {
                             .cloned()
                             .collect();
 
-                        let view_new_agent = cx.entity();
-                        let view_remove_repo = cx.entity();
+                        let collapsed_status_dot = if is_collapsed {
+                            let has_approval = project_sessions.iter().any(|s| {
+                                s.status == AgentStatus::AwaitingPermission
+                                    || self
+                                        .pending_permissions
+                                        .get(&s.id)
+                                        .is_some_and(|p| !p.is_empty())
+                            });
+                            let has_running = project_sessions
+                                .iter()
+                                .any(|s| s.status == AgentStatus::Running);
+                            if has_approval {
+                                Some(theme.status_attention)
+                            } else if has_running {
+                                Some(theme.status_running)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let view_toggle_project = cx.entity();
+                        let view_hover_project = cx.entity();
+                        let view_new_thread = cx.entity();
+                        let view_remove_project = cx.entity();
 
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("project-row-{project_id}")))
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(theme.text_primary)
-                                                    .child(project.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme.text_muted)
-                                                    .child(project.default_branch.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(button(
-                                                SharedString::from(format!(
-                                                    "new-agent-for-{project_id}"
-                                                )),
-                                                "+ Agent",
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Sm,
-                                                &theme,
-                                                move |window, cx| {
-                                                    view_new_agent.update(cx, |this, cx| {
-                                                        this.open_new_agent_modal(
-                                                            Some(project_id),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            ))
-                                            .child(button(
-                                                SharedString::from(format!(
-                                                    "remove-repo-{project_id}"
-                                                )),
-                                                "×",
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Sm,
-                                                &theme,
-                                                move |_, cx| {
-                                                    view_remove_repo.update(cx, |this, cx| {
-                                                        this.remove_project(project_id, cx);
-                                                    });
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .when(project_sessions.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("No agent worktrees yet."),
-                                )
-                            })
-                            .children(project_sessions.into_iter().map(|session| {
-                                let is_selected = Some(session.id) == active_id;
-                                let session_id = session.id;
-                                let session_for_delete = session.clone();
-                                let view_select = cx.entity();
-                                let view_delete = cx.entity();
-                                let dot_color = match session.status {
-                                    AgentStatus::Idle => theme.status_idle,
-                                    AgentStatus::Running => theme.status_running,
-                                    AgentStatus::AwaitingPermission => theme.status_attention,
-                                    AgentStatus::Error => theme.status_error,
-                                };
-
-                                let needs_approval = session.status
-                                    == AgentStatus::AwaitingPermission
-                                    || self
-                                        .pending_permissions
-                                        .get(&session.id)
-                                        .is_some_and(|p| !p.is_empty());
-
-                                div()
-                                    .id(SharedString::from(format!("agent-{}", session.id)))
-                                    .flex()
-                                    .flex_col()
                                     .gap(px(4.0))
-                                    .px(px(8.0))
-                                    .py(px(7.0))
+                                    .h(px(28.0))
+                                    .px(px(6.0))
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .bg(if is_selected {
-                                        theme.bg_active
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .border_1()
-                                    .border_color(if needs_approval {
-                                        theme.status_attention
-                                    } else if is_selected {
-                                        theme.border_default
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(move |style| {
-                                        if is_selected {
-                                            style
-                                        } else {
-                                            style.bg(theme.bg_hover)
-                                        }
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .on_hover(move |hovered, _, cx| {
+                                        view_hover_project.update(cx, |this, cx| {
+                                            if *hovered {
+                                                if this.hovered_project != Some(project_id) {
+                                                    this.hovered_project = Some(project_id);
+                                                    cx.notify();
+                                                }
+                                            } else if this.hovered_project == Some(project_id) {
+                                                this.hovered_project = None;
+                                                cx.notify();
+                                            }
+                                        });
                                     })
                                     .on_click(move |_, _, cx| {
-                                        view_select.update(cx, |this, cx| {
-                                            this.select_session(session_id, cx);
+                                        view_toggle_project.update(cx, |this, cx| {
+                                            if !this.collapsed_projects.remove(&project_id) {
+                                                this.collapsed_projects.insert(project_id);
+                                            }
+                                            cx.notify();
                                         });
                                     })
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .justify_between()
                                             .gap(px(6.0))
+                                            .min_w_0()
+                                            .flex_1()
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .size(px(7.0))
-                                                            .rounded_full()
-                                                            .bg(dot_color),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.0))
-                                                            .text_color(theme.text_primary)
-                                                            .child(session.name.clone()),
-                                                    ),
+                                                svg()
+                                                    .path(if is_collapsed {
+                                                        ICON_CHEVRON_RIGHT
+                                                    } else {
+                                                        ICON_CHEVRON_DOWN
+                                                    })
+                                                    .size(px(12.0))
+                                                    .flex_none()
+                                                    .text_color(theme.text_muted),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path(ICON_FOLDER)
+                                                    .size(px(13.5))
+                                                    .flex_none()
+                                                    .text_color(theme.text_secondary),
                                             )
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(mode_badge(
-                                                        session.permission_mode,
-                                                        &theme,
-                                                    ))
-                                                    .child({
-                                                        let view_rename = cx.entity();
-                                                        let session_for_rename = session.clone();
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "rename-agent-{}",
-                                                                session.id
-                                                            )))
-                                                            .px(px(4.0))
-                                                            .rounded_sm()
-                                                            .text_size(px(11.0))
-                                                            .text_color(theme.text_muted)
-                                                            .hover(|s| {
-                                                                s.bg(theme.bg_elevated)
-                                                                    .text_color(theme.text_primary)
-                                                            })
-                                                            .child("✎")
-                                                            .on_click(move |_, window, cx| {
-                                                                cx.stop_propagation();
-                                                                view_rename.update(
-                                                                    cx,
-                                                                    |this, cx| {
-                                                                        this.open_rename_session_modal(
-                                                                            session_for_rename
-                                                                                .clone(),
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            })
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "delete-agent-{}",
-                                                                session.id
-                                                            )))
-                                                            .px(px(4.0))
-                                                            .rounded_sm()
-                                                            .text_size(px(12.0))
-                                                            .text_color(theme.text_muted)
-                                                            .hover(|s| {
-                                                                s.bg(theme.diff_del_bg)
-                                                                    .text_color(theme.diff_del_text)
-                                                            })
-                                                            .child("×")
-                                                            .on_click(move |_, window, cx| {
-                                                                cx.stop_propagation();
-                                                                view_delete.update(
-                                                                    cx,
-                                                                    |this, cx| {
-                                                                        this.open_delete_session_modal(
-                                                                            session_for_delete
-                                                                                .clone(),
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            }),
-                                                    ),
-                                            ),
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child(project.name.clone()),
+                                            )
+                                            .when_some(collapsed_status_dot, |el, dot| {
+                                                el.child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .flex_none()
+                                                        .rounded_full()
+                                                        .bg(dot),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .justify_between()
-                                            .gap(px(6.0))
+                                            .flex_none()
+                                            .gap(px(2.0))
+                                            .when(is_project_hovered, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "remove-project-{project_id}"
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(22.0))
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .text_color(theme.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(theme.diff_del_bg)
+                                                                .text_color(theme.diff_del_text)
+                                                        })
+                                                        .tooltip(move |_, cx| {
+                                                            cx.new(move |_| HeaderTooltipView {
+                                                                text: SharedString::from(
+                                                                    "Remove project",
+                                                                ),
+                                                                theme,
+                                                            })
+                                                            .into()
+                                                        })
+                                                        .child(
+                                                            svg()
+                                                                .path(ICON_TRASH)
+                                                                .size(px(12.5))
+                                                                .text_color(theme.text_muted),
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            view_remove_project.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.remove_project(
+                                                                        project_id, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }),
+                                                )
+                                            })
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme.text_muted)
-                                                    .child(session.branch.clone()),
-                                            )
-                                            .child(
-                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "new-thread-for-{project_id}"
+                                                    )))
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
-                                                    .when(needs_approval, |el| {
-                                                        el.child(tag(
-                                                            "Approval",
-                                                            theme.bg_elevated,
-                                                            theme.status_attention,
-                                                            theme.status_attention,
-                                                        ))
+                                                    .justify_center()
+                                                    .size(px(22.0))
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.bg_elevated))
+                                                    .tooltip(move |_, cx| {
+                                                        cx.new(move |_| HeaderTooltipView {
+                                                            text: SharedString::from("New thread"),
+                                                            theme,
+                                                        })
+                                                        .into()
                                                     })
-                                                    .when(
-                                                        !needs_approval
-                                                            && session.status
-                                                                == AgentStatus::Running,
-                                                        |el| {
-                                                            el.child(tag(
-                                                                "Running",
-                                                                theme.diff_add_bg,
-                                                                theme.diff_add_text,
-                                                                theme.status_running,
-                                                            ))
-                                                        },
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_SQUARE_PEN)
+                                                            .size(px(13.0))
+                                                            .text_color(if is_project_hovered {
+                                                                theme.text_primary
+                                                            } else {
+                                                                theme.text_muted
+                                                            }),
                                                     )
-                                                    .when(session.worktree_missing, |el| {
-                                                        el.child(tag(
-                                                            "Missing",
-                                                            theme.diff_del_bg,
-                                                            theme.diff_del_text,
-                                                            theme.status_error,
-                                                        ))
-                                                    })
-                                                    .when(
-                                                        !session.worktree_missing
-                                                            && session.status == AgentStatus::Error,
-                                                        |el| {
-                                                            el.child(tag(
-                                                                "Error",
-                                                                theme.diff_del_bg,
-                                                                theme.diff_del_text,
-                                                                theme.status_error,
-                                                            ))
-                                                        },
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
                                                     )
-                                                    .when(session.is_dirty, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(10.0))
-                                                                .text_color(theme.status_attention)
-                                                                .child(format!(
-                                                                    "• {} mod",
-                                                                    session.changed_files
-                                                                )),
-                                                        )
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        view_new_thread.update(cx, |this, cx| {
+                                                            this.collapsed_projects
+                                                                .remove(&project_id);
+                                                            this.open_new_agent_modal(
+                                                                Some(project_id),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
                                                     }),
                                             ),
-                                    )
-                            }))
+                                    ),
+                            )
+                            .when(!is_collapsed, |el| {
+                                el.child(
+                                    div()
+                                        .ml(px(11.5))
+                                        .pl(px(10.0))
+                                        .border_l_1()
+                                        .border_color(theme.border_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .when(project_sessions.is_empty(), |inner| {
+                                            inner.child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child("No threads yet"),
+                                            )
+                                        })
+                                        .children(project_sessions.into_iter().map(|session| {
+                                            let is_selected = Some(session.id) == active_id;
+                                            let is_hovered =
+                                                self.hovered_session == Some(session.id);
+                                            let session_id = session.id;
+                                            let session_for_rename = session.clone();
+                                            let session_for_delete = session.clone();
+                                            let view_select = cx.entity();
+                                            let view_hover = cx.entity();
+                                            let view_rename = cx.entity();
+                                            let view_delete = cx.entity();
+
+                                            let needs_approval = session.status
+                                                == AgentStatus::AwaitingPermission
+                                                || self
+                                                    .pending_permissions
+                                                    .get(&session.id)
+                                                    .is_some_and(|p| !p.is_empty());
+
+                                            let status_dot = if needs_approval {
+                                                Some(theme.status_attention)
+                                            } else if session.status == AgentStatus::Running {
+                                                Some(theme.status_running)
+                                            } else if session.worktree_missing
+                                                || session.status == AgentStatus::Error
+                                            {
+                                                Some(theme.status_error)
+                                            } else {
+                                                None
+                                            };
+
+                                            let (status_label, status_color) = if needs_approval {
+                                                (
+                                                    "Approval".to_string(),
+                                                    theme.status_attention,
+                                                )
+                                            } else if session.status == AgentStatus::Running {
+                                                (
+                                                    "Running".to_string(),
+                                                    theme.status_running,
+                                                )
+                                            } else if session.worktree_missing {
+                                                ("Missing".to_string(), theme.diff_del_text)
+                                            } else if session.status == AgentStatus::Error {
+                                                ("Error".to_string(), theme.diff_del_text)
+                                            } else {
+                                                (
+                                                    format_relative_time(
+                                                        session.updated_at,
+                                                        now_ms,
+                                                    ),
+                                                    theme.text_muted,
+                                                )
+                                            };
+
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "thread-{}",
+                                                    session.id
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(if is_selected {
+                                                    theme.bg_active
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .when(needs_approval, |row| {
+                                                    row.border_1()
+                                                        .border_color(theme.status_attention)
+                                                })
+                                                .hover(move |style| {
+                                                    if is_selected {
+                                                        style
+                                                    } else {
+                                                        style.bg(theme.bg_hover)
+                                                    }
+                                                })
+                                                .on_hover(move |hovered, _, cx| {
+                                                    view_hover.update(cx, |this, cx| {
+                                                        if *hovered {
+                                                            if this.hovered_session
+                                                                != Some(session_id)
+                                                            {
+                                                                this.hovered_session =
+                                                                    Some(session_id);
+                                                                cx.notify();
+                                                            }
+                                                        } else if this.hovered_session
+                                                            == Some(session_id)
+                                                        {
+                                                            this.hovered_session = None;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    view_select.update(cx, |this, cx| {
+                                                        this.select_session(session_id, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .when_some(status_dot, |el, dot| {
+                                                            el.child(
+                                                                div()
+                                                                    .size(px(6.0))
+                                                                    .flex_none()
+                                                                    .rounded_full()
+                                                                    .bg(dot),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_size(px(12.5))
+                                                                .text_color(if is_selected {
+                                                                    theme.text_primary
+                                                                } else {
+                                                                    theme.text_secondary
+                                                                })
+                                                                .child(session.name.clone()),
+                                                        ),
+                                                )
+                                                .child(if is_hovered {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .flex_none()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "rename-thread-{}",
+                                                                    session.id
+                                                                )))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .size(px(20.0))
+                                                                .rounded_sm()
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme.bg_elevated)
+                                                                })
+                                                                .tooltip(move |_, cx| {
+                                                                    cx.new(move |_| {
+                                                                        HeaderTooltipView {
+                                                                            text: SharedString::from(
+                                                                                "Rename thread",
+                                                                            ),
+                                                                            theme,
+                                                                        }
+                                                                    })
+                                                                    .into()
+                                                                })
+                                                                .child(
+                                                                    svg()
+                                                                        .path(ICON_MODE_EDIT)
+                                                                        .size(px(12.0))
+                                                                        .text_color(
+                                                                            theme.text_secondary,
+                                                                        ),
+                                                                )
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation()
+                                                                    },
+                                                                )
+                                                                .on_click(move |_, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    view_rename.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.open_rename_session_modal(
+                                                                                session_for_rename
+                                                                                    .clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "delete-thread-{}",
+                                                                    session.id
+                                                                )))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .size(px(20.0))
+                                                                .rounded_sm()
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme.diff_del_bg)
+                                                                })
+                                                                .tooltip(move |_, cx| {
+                                                                    cx.new(move |_| {
+                                                                        HeaderTooltipView {
+                                                                            text: SharedString::from(
+                                                                                "Delete thread",
+                                                                            ),
+                                                                            theme,
+                                                                        }
+                                                                    })
+                                                                    .into()
+                                                                })
+                                                                .child(
+                                                                    svg()
+                                                                        .path(ICON_TRASH)
+                                                                        .size(px(12.0))
+                                                                        .text_color(
+                                                                            theme.text_secondary,
+                                                                        ),
+                                                                )
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation()
+                                                                    },
+                                                                )
+                                                                .on_click(move |_, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    view_delete.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.open_delete_session_modal(
+                                                                                session_for_delete
+                                                                                    .clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(11.0))
+                                                        .text_color(status_color)
+                                                        .child(status_label)
+                                                        .into_any_element()
+                                                })
+                                        })),
+                                )
+                            })
                     })),
             )
             .child(
                 div()
-                    .flex()
                     .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .p(px(8.0))
                     .border_t_1()
                     .border_color(theme.border_subtle)
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("⌘K • ⌘B • ⌘⇧D • ⌘J • ⌘,"),
-                    )
-                    .child(button(
-                        "refresh-worktrees-btn",
-                        "Refresh",
-                        ButtonVariant::Ghost,
-                        ButtonSize::Sm,
-                        &theme,
-                        move |_, cx| {
-                            view_refresh.update(cx, |this, cx| this.refresh_worktrees(cx));
-                        },
-                    )),
+                            .id("sidebar-settings-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .tooltip(move |_, cx| {
+                                cx.new(move |_| HeaderTooltipView {
+                                    text: SharedString::from("Settings (⌘,)"),
+                                    theme,
+                                })
+                                .into()
+                            })
+                            .child(
+                                svg()
+                                    .path(ICON_SETTINGS)
+                                    .size(px(14.0))
+                                    .flex_none()
+                                    .text_color(theme.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Settings"),
+                            )
+                            .on_click(move |_, window, cx| {
+                                view_settings.update(cx, |this, cx| {
+                                    this.open_settings_modal(window, cx);
+                                });
+                            }),
+                    ),
             )
     }
 
@@ -7221,6 +7508,31 @@ fn count_remaining_steps(text: &str, start: usize, mode: StreamPaceMode, cap: us
     count
 }
 
+fn now_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn format_relative_time(updated_at_ms: u64, now_ms: u64) -> String {
+    if updated_at_ms == 0 {
+        return String::new();
+    }
+    let elapsed_secs = now_ms.saturating_sub(updated_at_ms) / 1000;
+    if elapsed_secs < 60 {
+        "now".to_string()
+    } else if elapsed_secs < 3600 {
+        format!("{}m", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}h", elapsed_secs / 3600)
+    } else if elapsed_secs < 86_400 * 7 {
+        format!("{}d", elapsed_secs / 86_400)
+    } else {
+        format!("{}w", elapsed_secs / (86_400 * 7))
+    }
+}
+
 fn compute_steps_per_second(
     mode: StreamPaceMode,
     remaining_steps: usize,
@@ -7281,5 +7593,16 @@ mod tests {
         let streaming = compute_steps_per_second(StreamPaceMode::Word, 10, true);
         assert!(high > low);
         assert!(finishing > streaming);
+    }
+
+    #[test]
+    fn format_relative_time_renders_compact_units() {
+        let now = 1_700_000_000_000u64;
+        assert_eq!(format_relative_time(0, now), "");
+        assert_eq!(format_relative_time(now - 15_000, now), "now");
+        assert_eq!(format_relative_time(now - 5 * 60_000, now), "5m");
+        assert_eq!(format_relative_time(now - 3 * 3_600_000, now), "3h");
+        assert_eq!(format_relative_time(now - 2 * 86_400_000, now), "2d");
+        assert_eq!(format_relative_time(now - 14 * 86_400_000, now), "2w");
     }
 }

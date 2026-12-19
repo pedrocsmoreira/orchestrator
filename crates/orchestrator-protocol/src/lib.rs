@@ -168,6 +168,9 @@ pub struct AgentSessionSummary {
     pub changed_files: usize,
     #[serde(default)]
     pub worktree_missing: bool,
+    /// Unix epoch milliseconds of the most recent activity in this thread.
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 /// Parameters for creating a new isolated agent session + Git worktree.
