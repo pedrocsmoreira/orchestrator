@@ -19,7 +19,7 @@ use crate::terminal_view::TerminalView;
 use crate::theme::{
     DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, HEADER_HEIGHT, SIDEBAR_DEFAULT_WIDTH,
     SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_DEFAULT_HEIGHT, TERMINAL_MAX_HEIGHT,
-    TERMINAL_MIN_HEIGHT, Theme,
+    TERMINAL_MIN_HEIGHT, Theme, mono_font_family, ui_font_family,
 };
 use crate::ui::{
     ButtonSize, ButtonVariant, PreparedMarkdown, TabOption, TextArea, TextAreaEvent, TextInput,
@@ -29,8 +29,8 @@ use crate::ui::{
 use gpui::{
     Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollEvent, ScrollHandle, SharedString, Window, actions, div, point, prelude::*, px, rgb,
-    rgba, svg,
+    ScrollEvent, ScrollHandle, SharedString, Window, WindowAppearance, actions, div, point,
+    prelude::*, px, svg,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orchestrator_host::LocalHost;
@@ -38,7 +38,8 @@ use orchestrator_protocol::{
     AgentSessionId, AgentSessionSummary, AgentStatus, AppConfig, ChatMessage, ChatMessageRole,
     DiffBundle, DiffLineKind, FileChangeStatus, HostInfo, PendingPermission, PermissionMode,
     ProjectId, ProjectSummary, SessionConfigCategory, SessionEvent, SessionSelectOption,
-    TerminalId, TerminalSummary, ToolCallState, TurnCheckpoint, UpdateStatus, display_version,
+    TerminalId, TerminalSummary, ThemeMode, ToolCallState, TurnCheckpoint, UpdateStatus,
+    display_version,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -181,6 +182,7 @@ pub struct OrchestratorShell {
     active_modal: Option<ActiveModal>,
     permission_menu_open: bool,
     open_config_menu: Option<String>,
+    window_appearance: WindowAppearance,
     theme: Theme,
 
     sidebar_open: bool,
@@ -212,11 +214,13 @@ impl OrchestratorShell {
         host: Arc<LocalHost>,
         projects: Vec<ProjectSummary>,
         sessions: Vec<AgentSessionSummary>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = Theme::dark();
         let host_info = host.info().clone();
         let config = host.config_snapshot();
+        let window_appearance = window.appearance();
+        let theme = Theme::resolve(config.theme, window_appearance);
         let active_session_id = sessions.first().map(|s| s.id);
 
         let mut messages = HashMap::new();
@@ -350,6 +354,7 @@ impl OrchestratorShell {
             active_modal: None,
             permission_menu_open: false,
             open_config_menu: None,
+            window_appearance,
             theme,
             sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -380,6 +385,13 @@ impl OrchestratorShell {
             }
             let _ = shell.host.connect_session_sync(sid);
         }
+
+        // Live OS appearance detection (macOS Light/Dark mode transitions).
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.window_appearance = window.appearance();
+            this.refresh_theme(cx);
+        })
+        .detach();
 
         // Always check for updates on app boot while showing the boot update splash.
         // Pass `silent_on_error = false` so any failure is recorded for Settings -> Updates
@@ -444,6 +456,7 @@ impl OrchestratorShell {
                 this.projects = this.host.projects_snapshot();
                 this.sessions = this.host.sessions_snapshot();
                 this.onboarding_wizard = None;
+                this.refresh_theme(cx);
                 if let Some(sid) = this.active_session_id {
                     if this.terminal_open {
                         this.ensure_terminal_for_session(sid, cx);
@@ -469,6 +482,53 @@ impl OrchestratorShell {
             return wizard.focus_handle(cx);
         }
         self.composer.focus_handle(cx)
+    }
+
+    fn apply_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        let new_theme = Theme::resolve(mode, self.window_appearance);
+        self.theme = new_theme;
+        self.composer
+            .update(cx, |composer, cx| composer.set_theme(new_theme, cx));
+        self.commit_input
+            .update(cx, |input, cx| input.set_theme(new_theme, cx));
+        for tabs in self.session_terminals.values() {
+            for entry in tabs {
+                entry
+                    .view
+                    .update(cx, |term, cx| term.set_theme(new_theme, cx));
+            }
+        }
+        if let Some(wizard) = &self.onboarding_wizard {
+            wizard.update(cx, |w, cx| w.set_theme(new_theme, cx));
+        }
+        if let Some(modal) = &self.active_modal {
+            match modal {
+                ActiveModal::Settings(v) => v.update(cx, |m, cx| m.set_theme(new_theme, cx)),
+                ActiveModal::AddProject(v) => v.update(cx, |m, cx| m.set_theme(new_theme, cx)),
+                ActiveModal::NewAgent(v) => v.update(cx, |m, cx| m.set_theme(new_theme, cx)),
+                ActiveModal::DeleteSession(v) => v.update(cx, |m, cx| m.set_theme(new_theme, cx)),
+                ActiveModal::RenameSession(v) => v.update(cx, |m, cx| m.set_theme(new_theme, cx)),
+                ActiveModal::CommandPalette(v) => v.update(cx, |m, cx| m.set_theme(new_theme, cx)),
+                ActiveModal::ConfirmUpdateRestart { .. } => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_theme(&mut self, cx: &mut Context<Self>) {
+        self.apply_theme_mode(self.config.theme, cx);
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.config.theme = mode;
+        if let Err(err) = self.host.save_config_sync(self.config.clone()) {
+            self.set_error_notice(format!("Failed to save theme preference: {err}"), cx);
+        }
+        self.refresh_theme(cx);
+        self.set_info_notice(
+            format!("Theme set to {} ({}).", mode.label(), mode.description()),
+            cx,
+        );
     }
 
     /// Applies a single host event and returns `true` if `OrchestratorShell` should re-render.
@@ -1502,6 +1562,7 @@ impl OrchestratorShell {
         cx.subscribe(&modal, |this, _, event: &SettingsEvent, cx| match event {
             SettingsEvent::Saved(new_config) => {
                 this.config = new_config.clone();
+                this.refresh_theme(cx);
                 if let Some(default_harness) = new_config.default_harness() {
                     this.set_info_notice(
                         format!(
@@ -1514,6 +1575,9 @@ impl OrchestratorShell {
                     );
                 }
             }
+            SettingsEvent::ThemePreview(mode) => {
+                this.apply_theme_mode(*mode, cx);
+            }
             SettingsEvent::RerunOnboarding => {
                 this.launch_onboarding_wizard(true, cx);
             }
@@ -1523,7 +1587,7 @@ impl OrchestratorShell {
             }
             SettingsEvent::Closed => {
                 this.active_modal = None;
-                cx.notify();
+                this.refresh_theme(cx);
             }
         })
         .detach();
@@ -1998,6 +2062,21 @@ impl OrchestratorShell {
                 action: PaletteAction::ToggleTerminal,
             });
         }
+        for mode in ThemeMode::ALL {
+            let current = if self.config.theme == mode {
+                " (current)"
+            } else {
+                ""
+            };
+            cmds.push(PaletteCommand {
+                id: format!("theme-{}", mode.label().to_lowercase()),
+                category: "Theme",
+                title: format!("Theme: {}{current}", mode.label()),
+                subtitle: Some(mode.description().to_string()),
+                shortcut: None,
+                action: PaletteAction::SetThemeMode(mode),
+            });
+        }
         cmds.push(PaletteCommand {
             id: "app-refresh".to_string(),
             category: "Action",
@@ -2119,6 +2198,7 @@ impl OrchestratorShell {
                 cx.notify();
             }
             PaletteAction::SetPermissionMode(mode) => self.set_permission_mode(mode, cx),
+            PaletteAction::SetThemeMode(mode) => self.set_theme_mode(mode, cx),
             PaletteAction::SetConfigOption {
                 config_id,
                 option_name,
@@ -2197,7 +2277,10 @@ impl OrchestratorShell {
 
     fn on_close_modal(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
-        if self.active_modal.take().is_some() {
+        if let Some(closed) = self.active_modal.take() {
+            if matches!(closed, ActiveModal::Settings(_)) {
+                self.refresh_theme(cx);
+            }
             changed = true;
         }
         if self.permission_menu_open {
@@ -3589,7 +3672,7 @@ impl OrchestratorShell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme.scrim)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 view_backdrop.update(cx, |this, cx| {
                     this.active_modal = None;
@@ -5195,7 +5278,12 @@ impl OrchestratorShell {
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.accent_hover))
                             .active(|s| s.opacity(0.85))
-                            .child(svg().path(ICON_SEND).size(px(15.0)).text_color(rgb(0xffffff)))
+                            .child(
+                                svg()
+                                    .path(ICON_SEND)
+                                    .size(px(15.0))
+                                    .text_color(theme.text_on_accent),
+                            )
                             .on_click(move |_, window, cx| {
                                 let maybe_text = composer_for_send
                                     .update(cx, |input, cx| input.take_trimmed(window, cx));
@@ -5907,7 +5995,7 @@ impl OrchestratorShell {
                         .bg(theme.accent)
                         .text_size(px(13.0))
                         .line_height(px(20.0))
-                        .text_color(rgb(0xffffff))
+                        .text_color(theme.text_on_accent)
                         .child(user_body),
                 )
                 .into_any_element();
@@ -6814,6 +6902,7 @@ impl OrchestratorShell {
                                             .bg(bg)
                                             .px(px(6.0))
                                             .py(px(1.5))
+                                            .font_family(mono_font_family())
                                             .text_size(px(11.0))
                                             .line_height(px(16.0))
                                             .child(
@@ -7246,6 +7335,7 @@ impl Render for OrchestratorShell {
                 .flex()
                 .flex_col()
                 .size_full()
+                .font_family(ui_font_family())
                 .bg(theme.bg_app)
                 .text_color(theme.text_primary)
                 .track_focus(&self.focus_handle)
@@ -7295,6 +7385,7 @@ impl Render for OrchestratorShell {
             .flex()
             .flex_col()
             .size_full()
+            .font_family(ui_font_family())
             .bg(theme.bg_app)
             .text_color(theme.text_primary)
             .track_focus(&self.focus_handle)

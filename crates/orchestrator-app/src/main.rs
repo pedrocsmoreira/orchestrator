@@ -14,6 +14,7 @@ use crate::command_palette::bind_command_palette_keys;
 use crate::icons::Icons;
 use crate::shell::{OrchestratorShell, Quit, bind_shell_keys};
 use crate::terminal_view::bind_terminal_keys;
+use crate::theme::init_fonts;
 use crate::ui::{bind_text_area_keys, bind_text_input_keys};
 use gpui::{
     App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size,
@@ -24,6 +25,7 @@ use std::sync::Arc;
 
 fn main() {
     application().with_assets(Icons).run(|cx: &mut App| {
+        init_fonts(cx.text_system());
         bind_shell_keys(cx);
         bind_text_input_keys(cx);
         bind_text_area_keys(cx);
@@ -53,8 +55,8 @@ fn main() {
             ..Default::default()
         };
 
-        let opening = cx.open_window(options, move |_window, cx| {
-            cx.new(|cx| OrchestratorShell::new(host, projects, sessions, cx))
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| OrchestratorShell::new(host, projects, sessions, window, cx))
         });
 
         cx.spawn(async move |cx| {

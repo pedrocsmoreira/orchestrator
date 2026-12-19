@@ -105,6 +105,11 @@ impl TextInput {
         self.content.as_ref()
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
         let content: SharedString = value.into();
         let end = content.len();

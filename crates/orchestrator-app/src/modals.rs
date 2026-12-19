@@ -2,7 +2,7 @@ use crate::theme::Theme;
 use crate::ui::{ButtonSize, ButtonVariant, TextInput, TextInputEvent, button, tag};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    PathPromptOptions, SharedString, Window, div, prelude::*, px, rgba,
+    PathPromptOptions, SharedString, Window, div, prelude::*, px,
 };
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::{
@@ -73,6 +73,14 @@ impl AddProjectModal {
 
     pub fn initial_focus_handle(&self, cx: &App) -> FocusHandle {
         self.path_input.focus_handle(cx)
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.path_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.worktree_override_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        cx.notify();
     }
 
     fn browse_folder(&mut self, cx: &mut Context<Self>) {
@@ -157,7 +165,7 @@ impl Render for AddProjectModal {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme.scrim)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 view_backdrop.update(cx, |_, cx| cx.emit(AddProjectEvent::Closed));
@@ -397,6 +405,14 @@ impl NewAgentModal {
         self.name_input.focus_handle(cx)
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.name_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.base_branch_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        cx.notify();
+    }
+
     fn selected_project(&self) -> Option<&ProjectSummary> {
         self.projects
             .iter()
@@ -492,7 +508,7 @@ impl Render for NewAgentModal {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme.scrim)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 view_backdrop.update(cx, |_, cx| cx.emit(NewAgentEvent::Closed));
@@ -846,6 +862,11 @@ impl DeleteSessionModal {
         }
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     fn confirm(&mut self, cx: &mut Context<Self>) {
         match self
             .host
@@ -883,7 +904,7 @@ impl Render for DeleteSessionModal {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme.scrim)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 view_backdrop.update(cx, |_, cx| cx.emit(DeleteSessionEvent::Closed));
@@ -1099,6 +1120,12 @@ impl RenameSessionModal {
         }
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.name_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        cx.notify();
+    }
+
     pub fn initial_focus_handle(&self, cx: &App) -> FocusHandle {
         self.name_input.focus_handle(cx)
     }
@@ -1141,7 +1168,7 @@ impl Render for RenameSessionModal {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme.scrim)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 view_backdrop.update(cx, |_, cx| cx.emit(RenameSessionEvent::Closed));

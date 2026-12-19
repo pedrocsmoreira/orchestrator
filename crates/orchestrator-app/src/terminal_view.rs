@@ -1,4 +1,4 @@
-use crate::theme::Theme;
+use crate::theme::{Theme, mono_font_family};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity, FocusHandle,
     Focusable, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding,
@@ -8,7 +8,7 @@ use gpui::{
 };
 use orchestrator_host::LocalHost;
 use orchestrator_protocol::TerminalId;
-use orchestrator_pty::{DEFAULT_BG, RgbColor, TerminalEmulator};
+use orchestrator_pty::{DEFAULT_BG, DEFAULT_FG, RgbColor, TerminalEmulator};
 use std::sync::Arc;
 
 actions!(orchestrator_terminal, [TerminalCopy, TerminalPaste]);
@@ -24,13 +24,8 @@ const TERM_FONT_SIZE: Pixels = px(12.5);
 const TERM_LINE_HEIGHT: Pixels = px(17.5);
 
 fn mono_font(bold: bool, italic: bool) -> Font {
-    let family = if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "monospace"
-    };
     Font {
-        family: family.into(),
+        family: mono_font_family(),
         features: FontFeatures::default(),
         fallbacks: None,
         weight: if bold {
@@ -90,6 +85,11 @@ impl TerminalView {
 
     pub fn feed_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.emulator.feed(bytes);
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
         cx.notify();
     }
 
@@ -461,7 +461,13 @@ impl Element for TerminalCanvas {
                 let ch_len = ch.len_utf8();
                 row_text.push(ch);
 
-                let color = rgb_to_hsla(cell.fg);
+                let color = if cell.fg == DEFAULT_FG {
+                    theme.text_primary
+                } else if cell.fg == DEFAULT_FG.dimmed() {
+                    theme.text_muted
+                } else {
+                    rgb_to_hsla(cell.fg)
+                };
                 let font = mono_font(cell.bold, cell.italic);
                 let underline = cell.underline.then_some(UnderlineStyle {
                     color: Some(color),

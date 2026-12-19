@@ -10,7 +10,7 @@ pub use chat::{
 };
 pub use config::{
     AppConfig, DefaultsConfig, ExternalToolsConfig, HarnessConfig, IdePreset, TerminalPreset,
-    UpdatesConfig, WorktreeConfig,
+    ThemeMode, UpdatesConfig, WorktreeConfig,
 };
 pub use diff::{
     DiffBundle, DiffFile, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, TurnCheckpoint,
